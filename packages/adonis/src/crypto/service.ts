@@ -442,10 +442,15 @@ export class CryptoService {
     return record;
   }
 
-  /** The version to use: the one asked for, or the latest. Retired versions are refused. */
+  /**
+   * The version to use: the one asked for, or the latest. Retired versions are refused for
+   * operations that consume a key's secrecy. `ignorePolicy` is for verification only: a signature
+   * made by a version stays checkable after that version is retired for decryption.
+   */
   async #versionFor(
     record: CryptoKeyRecord,
     requested: number | undefined,
+    options: { ignorePolicy?: boolean } = {},
   ): Promise<CryptoKeyVersionRecord> {
     const version = requested ?? record.latestVersion;
     if (!Number.isInteger(version) || version < 1) {
@@ -454,7 +459,7 @@ export class CryptoService {
     if (version > record.latestVersion) {
       throw new CryptoError('invalid', `crypto: "${record.name}" has no version ${version}`);
     }
-    if (version < record.minDecryptionVersion) {
+    if (!options.ignorePolicy && version < record.minDecryptionVersion) {
       throw new CryptoError(
         'invalid',
         `crypto: version ${version} of "${record.name}" is retired (minDecryptionVersion is ${record.minDecryptionVersion})`,
@@ -1281,7 +1286,9 @@ export class CryptoService {
         // A signature envelope names its key and version: serve exactly that record, never the
         // latest, so rotating a key cannot make an older signature unverifiable.
         if (parsed.key !== name) return { result: { key: name, valid: false } };
-        const version = await this.#versionFor(record, parsed.version);
+        // Verification is not decryption: `minDecryptionVersion` retires a version for opening data,
+        // it must not retire signatures that version already produced.
+        const version = await this.#versionFor(record, parsed.version, { ignorePolicy: true });
         // The public half is re-derived from the sealed seed; the column is not a trust anchor.
         const material = await this.#material(record, version);
         if (!('seed' in material)) {
@@ -1304,18 +1311,23 @@ export class CryptoService {
       // Verification accepts every version's public key: rotation must not invalidate signatures
       // made before it. Each half is re-derived from that version's sealed private key rather than
       // read from the unsealed OKP column, so a tampered row cannot make an attacker's signature
-      // verify. A version that will not open contributes nothing, exactly like a missing key did.
+      // verify. A version that will not open is skipped, but if none open the keyring is broken and
+      // that must be an error, never "this signature is bad".
       const keys: PublicJwk[] = [];
+      let opened = 0;
       for (const version of versions) {
-        if (version.publicKey?.kty !== 'OKP') continue;
-        try {
-          const material = await this.#material(record, version);
-          if (material.kind === 'x25519' || material.kind === 'ed25519') {
-            keys.push(publicJwkOf(material.privateKey));
-          }
-        } catch {
-          // unreadable material: skip this version, do not fail the whole verification
+        const material = await this.#material(record, version).catch(() => undefined);
+        if (material === undefined) continue;
+        opened += 1;
+        if (material.kind === 'x25519' || material.kind === 'ed25519') {
+          keys.push(publicJwkOf(material.privateKey));
         }
+      }
+      if (versions.length > 0 && opened === 0) {
+        throw new CryptoError(
+          'unreadable',
+          `crypto: no version of "${name}" could be opened to verify the signature`,
+        );
       }
       return {
         result: { key: name, valid: kitVerify(keys, bytes, signature) },
@@ -1386,37 +1398,41 @@ export class CryptoService {
   }
 
   /**
-   * The public half as served to clients. On PQ keys the stored `public_key` column is not trusted:
-   * it sits outside the keyring AAD, and this is the one place where it would become an external
-   * trust anchor. The half is re-derived from the sealed seed instead, so a tampered column cannot
-   * make a client encapsulate to somebody else's key.
+   * The public half as served to clients. The stored `public_key` column sits outside the keyring
+   * AAD, so it is not a trust anchor: on PQ keys the half is re-derived from the sealed seed, and on
+   * classical keys from the sealed private JWK. A tampered column can neither make a client
+   * encapsulate to somebody else's key nor publish a key the server does not hold.
    */
   async #publicView(
     record: CryptoKeyRecord,
     version: CryptoKeyVersionRecord,
   ): Promise<PublicKeyResult> {
-    const stored = version.publicKey;
-    if (!stored || !version.kid) {
-      throw new CryptoError('unreadable', `crypto: "${record.name}" has no public key on record`);
+    if (!version.kid) {
+      throw new CryptoError('unreadable', `crypto: "${record.name}" has no key id on record`);
     }
-    if (stored.kty === 'AKP') {
+    if (record.type === 'x25519' || record.type === 'ed25519') {
       const material = await this.#material(record, version);
-      if (!('seed' in material)) {
+      if (material.kind !== record.type) {
         throw new CryptoError('unreadable', `crypto: "${record.name}" is not a ${record.type} key`);
       }
+      const jwk = publicJwkOf(material.privateKey);
       return {
         key: record.name,
-        type: material.kind,
+        type: record.type,
         kid: version.kid,
-        publicKey: material.publicKey,
+        jwk,
+        jwks: { keys: [jwk] },
       };
+    }
+    const material = await this.#material(record, version);
+    if (!('seed' in material)) {
+      throw new CryptoError('unreadable', `crypto: "${record.name}" is not a ${record.type} key`);
     }
     return {
       key: record.name,
-      type: record.type as 'x25519' | 'ed25519',
+      type: material.kind,
       kid: version.kid,
-      jwk: stored,
-      jwks: { keys: [stored] },
+      publicKey: material.publicKey,
     };
   }
 

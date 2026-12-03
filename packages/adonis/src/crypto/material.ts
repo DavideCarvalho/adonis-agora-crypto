@@ -120,23 +120,27 @@ export async function openMaterial(
     if (isKemKeyType(type) || isPqSigningKeyType(type)) {
       const parsed = JSON.parse(text) as { seed?: unknown };
       if (typeof parsed.seed !== 'string' || parsed.seed === '') throw new Error('no seed');
-      if (publicKey?.kty !== 'AKP' || publicKey.alg !== type) {
-        throw new Error('no public half on record');
-      }
-      if (typeof publicKey.x !== 'string' || publicKey.x === '') {
-        throw new Error('public half is not a string');
-      }
       // Re-deriving also validates the seed's length and format for this parameter set.
       const derived = derivePqPublicKey(type, parsed.seed);
-      const stored = Buffer.from(publicKey.x, 'base64url');
-      if (
-        stored.length !== Buffer.byteLength(derived, 'base64url') ||
-        !timingSafeEqual(stored, Buffer.from(derived, 'base64url'))
-      ) {
-        throw new Error('public half does not match the seed');
-      }
-      if (publicKey.kid !== pqKid(derived)) {
-        throw new Error('public half kid does not match the seed');
+      // The stored half is an optional cross-check, not a gate: nulling the column must not make a
+      // usable key unreadable, and a swapped one must never be accepted.
+      if (publicKey !== undefined) {
+        if (publicKey.kty !== 'AKP' || publicKey.alg !== type) {
+          throw new Error('public half belongs to another algorithm');
+        }
+        if (typeof publicKey.x !== 'string' || publicKey.x === '') {
+          throw new Error('public half is not a string');
+        }
+        const stored = Buffer.from(publicKey.x, 'base64url');
+        if (
+          stored.length !== Buffer.byteLength(derived, 'base64url') ||
+          !timingSafeEqual(stored, Buffer.from(derived, 'base64url'))
+        ) {
+          throw new Error('public half does not match the seed');
+        }
+        if (publicKey.kid !== pqKid(derived)) {
+          throw new Error('public half kid does not match the seed');
+        }
       }
       return { kind: type, seed: parsed.seed, publicKey: derived };
     }

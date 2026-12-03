@@ -100,12 +100,14 @@ describe('post-quantum key material', () => {
     ).toEqual(material);
   });
 
-  it('refuses PQ material with no public half on record', async () => {
+  it('opens without a public half on record and refuses a foreign one', async () => {
     const material = generateMaterial('ml-kem-768');
     const sealed = await sealMaterial(keyring, 'shop', 'orders', 7, material);
-    await expect(
-      openMaterial(keyring, 'shop', 'orders', 7, 'ml-kem-768', sealed.sealed),
-    ).rejects.toMatchObject({ code: 'unreadable' });
+    // The column is a cross-check, not a gate: a nulled column must not make a usable key unreadable.
+    expect(await openMaterial(keyring, 'shop', 'orders', 7, 'ml-kem-768', sealed.sealed)).toEqual(
+      material,
+    );
+    // A row carrying somebody else's half is still refused.
     await expect(
       openMaterial(keyring, 'shop', 'orders', 7, 'ml-kem-768', sealed.sealed, {
         kty: 'OKP',

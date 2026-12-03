@@ -125,6 +125,24 @@ describe('post-quantum service operations', () => {
     ).toEqual({ key: 'webhook', valid: true });
   });
 
+  it('keeps verifying a PQ signature after its version is retired for decryption', async () => {
+    const { service, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'webhook', type: 'ml-dsa-65' });
+    const first = await service.sign(principal, { key: 'webhook', message: 'body' });
+    await service.rotateKey(principal, 'webhook');
+    await service.updateKeyPolicy(principal, 'webhook', { minDecryptionVersion: 2 });
+    // A decryption floor must not retire verification, same as the classical path.
+    expect(
+      (
+        await service.verify(principal, {
+          key: 'webhook',
+          message: 'body',
+          signature: first.signature,
+        })
+      ).valid,
+    ).toBe(true);
+  });
+
   it('reports valid:false, not an error, for a PQ signature made by another key', async () => {
     const { service, principal } = memoryCrypto();
     await service.createKey(principal, { name: 'webhook', type: 'ml-dsa-65' });
@@ -235,16 +253,20 @@ describe('classical verification integrity', () => {
     const signed = await service.sign(principal, { key: 'webhook', message: 'body' });
 
     // Attacker replaces the published half with their own, keeping the genuine kid.
+    // `verify` reads `store.versions`, so that is what has to be mocked.
     const { generateKeyPair } = await import('../../src/crypto-kit/index.js');
     const attacker = generateKeyPair('ed25519');
-    const row = await store.version('shop', 'webhook', 1);
-    if (!row) throw new Error('unreachable');
-    store.version = async () => ({
-      ...row,
-      publicKey: { ...attacker.publicKey, kid: row.kid ?? '' },
-    });
+    const rows = await store.versions('shop', 'webhook');
+    const realVersions = store.versions.bind(store);
+    store.versions = async (partition: string, name: string) => {
+      const found = await realVersions(partition, name);
+      return found.map((row) => ({
+        ...row,
+        publicKey: { ...attacker.publicKey, kid: row.kid ?? '' },
+      }));
+    };
 
-    // The real signature still verifies (the sealed private key is the source of truth) ...
+    // The real signature still verifies: the sealed private key is the source of truth.
     expect(
       (
         await service.verify(principal, {
@@ -254,15 +276,48 @@ describe('classical verification integrity', () => {
         })
       ).valid,
     ).toBe(true);
-    // ... and a signature made with the attacker's key does not.
+    // And a signature made with the attacker's key does not verify.
+    const { sign: kitSign } = await import('../../src/crypto-kit/index.js');
+    const forged = kitSign(attacker.privateKey, Buffer.from('body'));
+    expect(rows[0]?.kid).toBeTruthy();
+    expect(
+      (await service.verify(principal, { key: 'webhook', message: 'body', signature: forged }))
+        .valid,
+    ).toBe(false);
+  });
+
+  it('reports a broken keyring as unreadable, not as an invalid signature', async () => {
+    const { service, store, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'webhook', type: 'ed25519' });
+    const signed = await service.sign(principal, { key: 'webhook', message: 'body' });
+    // A server whose root keyring cannot open this material: every version fails, so answering
+    // `valid: false` would slander a good signature.
+    const { CryptoService } = await import('../../src/crypto/service.js');
+    const { testKeyring } = await import('../../src/testing/index.js');
+    const broken = new CryptoService({
+      store,
+      keyring: testKeyring({ appKey: 'a-different-root-key-material' }),
+    });
+    await expect(
+      broken.verify(principal, { key: 'webhook', message: 'body', signature: signed.signature }),
+    ).rejects.toMatchObject({ code: 'unreadable' });
+  });
+
+  it('keeps verifying after a version is retired for decryption', async () => {
+    const { service, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'webhook', type: 'ed25519' });
+    const first = await service.sign(principal, { key: 'webhook', message: 'body' });
+    await service.rotateKey(principal, 'webhook');
+    await service.updateKeyPolicy(principal, 'webhook', { minDecryptionVersion: 2 });
+    // Retiring a version for decryption must not retire the signatures it already produced.
     expect(
       (
         await service.verify(principal, {
           key: 'webhook',
           message: 'body',
-          signature: `agora:sig1:${row.kid}:${'A'.repeat(64)}`,
+          signature: first.signature,
         })
       ).valid,
-    ).toBe(false);
+    ).toBe(true);
   });
 });

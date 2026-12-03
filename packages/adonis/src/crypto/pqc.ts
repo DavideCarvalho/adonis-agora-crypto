@@ -121,7 +121,8 @@ export function signPq(type: PqSigningKeyType, seed: string, message: Uint8Array
 /**
  * The same signature as {@link signPq}, computed on the libuv threadpool. SLH-DSA `s` parameter
  * sets take 1.6–2.6 s per signature, which would freeze the event loop for every other request;
- * the service must use this variant. The output is identical, SLH-DSA signing is deterministic.
+ * the service must use this variant. ML-DSA and SLH-DSA are hedged, so two signatures over the
+ * same message differ byte for byte — both verify against the same public key.
  */
 export function signPqAsync(
   type: PqSigningKeyType,
