@@ -28,27 +28,25 @@ change that touches the hot paths, and on the machine class you deploy to.
 
 ## Post-quantum is a different order of cost
 
-PQ operations are not microsecond-scale like AES. Signing dominates, and SLH-DSA `s` sets are the
-extreme case: **roughly 0.3–2 s per signature**, versus 1–2 ms for ML-DSA. All measured here, batched,
-median of seven batches.
+PQ operations are not microsecond-scale like AES. Signing and key generation dominate; verification
+is cheap.
 
-| Type | Sign | Verify |
+`pnpm bench` now includes the post-quantum sections — ML-DSA and every SLH-DSA parameter set for
+sign/verify, the three ML-KEM sets for encapsulate/decapsulate, and key generation with p50/p95.
+Use it on your own hardware; the numbers move by up to ~2× between runs on a loaded box.
+
+| Family | Sign | Verify |
 | --- | --- | --- |
-| `ml-dsa-65` | 1–2 ms | 0.3 ms |
-| `slh-dsa-sha2-128f` | 13 ms | 0.8 ms |
-| `slh-dsa-sha2-128s` | 280–400 ms | 0.3 ms |
-| `slh-dsa-shake-192s` | 1320–1650 ms | 1.1 ms |
+| ML-DSA | 1–5 ms | 0.3–1 ms |
+| SLH-DSA `-f` | 15–250 ms | 1–9 ms |
+| SLH-DSA `-s` | 0.3–2.3 s | 1–5 ms |
 
-Key generation for the slowest sets is also not free: `slh-dsa-shake-128s` has a p95 of ~800 ms
-(max over a second), so creating one of those keys on a request path is a stall.
+ML-KEM encapsulation and decapsulation are tens to hundreds of microseconds. Key generation is where
+the surprise is: the SLH-DSA `s` sets take 50–450 ms at p50 with a p95 up to ~1.5 s, so `createKey` or
+`rotateKey` on one of those can stall a request. Create them out of band.
 
-The `s` figures vary run to run on a shared box (up to ~2×); see the per-type table and the caveats in
-[Post-quantum](/docs/crypto/post-quantum#cost).
-
-KEM encapsulation/decapsulation is cheap (sub-millisecond for ML-KEM). PQ sign and verify run on the
-libuv threadpool, so a slow signature does not block the event loop — but it holds a thread, which
-caps throughput. Use `ml-dsa-65` on request paths and reserve SLH-DSA for rarely-signed, long-lived
-material. The full table is in [Post-quantum](/docs/crypto/post-quantum#cost).
+The full per-family discussion, including why the fine ordering inside a family is not measurable on a
+shared box, is in [Post-quantum](/docs/crypto/post-quantum#cost).
 
 ## Measured (Node 24.22.2, this repo, one vCPU)
 

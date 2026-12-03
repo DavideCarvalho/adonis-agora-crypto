@@ -5,9 +5,10 @@
  *   node scripts/bench-crypto.mjs [--json]
  *
  * It measures the hot paths (the Adonis encryption the crypto kit uses, the kit's X25519 and
- * Ed25519, HMAC, and the HTTP round trip through the crypto server), then probes the **event loop**
- * while the same work runs: synchronous `createCipheriv` (what Adonis' encryption does) against
- * `crypto.subtle` (Node's async WebCrypto, which runs on the libuv threadpool).
+ * Ed25519, HMAC, the post-quantum sign/verify/KEM/keygen paths, and the HTTP round trip through the
+ * crypto server), then probes the **event loop** while the same work runs: synchronous
+ * `createCipheriv` (what Adonis' encryption does) against `crypto.subtle` (Node's async WebCrypto,
+ * which runs on the libuv threadpool).
  *
  * Not part of `pnpm test`: numbers on a shared CI box are noisy. The bench is for a human answer
  * ("do we need worker threads?") and for before/after measurements.
@@ -137,6 +138,106 @@ record(
     createHmac('sha256', hmacKey).update(message).digest('base64url');
   }),
 );
+
+// 3b. Post-quantum primitives.
+//
+// These cannot use `measure()`: its "run for 400 ms" loop is meaningless for an SLH-DSA `s` signature
+// that costs over a second, and single operations on a shared box are noise. Each type is timed in
+// a batch sized to its cost, the batch is repeated, and the median is reported.
+const pq = await import(`${root}packages/adonis/dist/src/crypto/pqc.js`);
+const pqMessage = Buffer.from('bench message');
+const pqTypes = [
+  ['ml-dsa-44', 200],
+  ['ml-dsa-65', 200],
+  ['ml-dsa-87', 200],
+  ['slh-dsa-sha2-128f', 40],
+  ['slh-dsa-sha2-192f', 30],
+  ['slh-dsa-sha2-256f', 20],
+  ['slh-dsa-shake-128f', 30],
+  ['slh-dsa-shake-192f', 20],
+  ['slh-dsa-shake-256f', 10],
+  ['slh-dsa-sha2-128s', 3],
+  ['slh-dsa-sha2-192s', 2],
+  ['slh-dsa-sha2-256s', 2],
+  ['slh-dsa-shake-128s', 2],
+  ['slh-dsa-shake-192s', 1],
+  ['slh-dsa-shake-256s', 1],
+];
+const median = (samples) => {
+  const sorted = [...samples].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)] ?? 0;
+};
+const pqRows = [];
+for (const [type, perBatch] of pqTypes) {
+  const pair = pq.generatePqKeyPair(type);
+  const signature = pq.signPq(type, pair.seed, pqMessage);
+  pq.verifyPq(type, pair.publicKey, pqMessage, signature);
+  const signBatches = [];
+  const verifyBatches = [];
+  const rounds = type.endsWith('s') ? 3 : 5;
+  for (let round = 0; round < rounds; round += 1) {
+    const signAt = performance.now();
+    let fresh = signature;
+    for (let index = 0; index < perBatch; index += 1) {
+      fresh = pq.signPq(type, pair.seed, pqMessage);
+    }
+    signBatches.push((performance.now() - signAt) / perBatch);
+    const verifyAt = performance.now();
+    for (let index = 0; index < perBatch; index += 1) {
+      pq.verifyPq(type, pair.publicKey, pqMessage, fresh);
+    }
+    verifyBatches.push((performance.now() - verifyAt) / perBatch);
+  }
+  pqRows.push({
+    type,
+    signMs: median(signBatches),
+    verifyMs: median(verifyBatches),
+    signSpread: [Math.min(...signBatches), Math.max(...signBatches)],
+  });
+}
+const kemRows = [];
+for (const type of ['ml-kem-512', 'ml-kem-768', 'ml-kem-1024']) {
+  const pair = pq.generatePqKeyPair(type);
+  const { ciphertext } = pq.encapsulatePq(type, pair.publicKey);
+  const encaps = [];
+  const decaps = [];
+  for (let round = 0; round < 5; round += 1) {
+    const at = performance.now();
+    for (let index = 0; index < 200; index += 1) pq.encapsulatePq(type, pair.publicKey);
+    encaps.push((performance.now() - at) / 200);
+    const back = performance.now();
+    for (let index = 0; index < 200; index += 1) {
+      pq.decapsulatePq(type, ciphertext, pair.seed);
+    }
+    decaps.push((performance.now() - back) / 200);
+  }
+  kemRows.push({ type, encapsulateMs: median(encaps), decapsulateMs: median(decaps) });
+}
+const keygenRows = [];
+for (const type of [
+  'ml-kem-768',
+  'ml-dsa-65',
+  'slh-dsa-sha2-128f',
+  'slh-dsa-sha2-128s',
+  'slh-dsa-shake-128s',
+  'slh-dsa-shake-192s',
+  'slh-dsa-shake-256s',
+]) {
+  const samples = [];
+  const runs = type.includes('-s') ? 20 : 40;
+  for (let index = 0; index < runs; index += 1) {
+    const at = performance.now();
+    pq.generatePqKeyPair(type);
+    samples.push(performance.now() - at);
+  }
+  samples.sort((a, b) => a - b);
+  keygenRows.push({
+    type,
+    p50: samples[Math.floor(samples.length * 0.5)],
+    p95: samples[Math.floor(samples.length * 0.95)],
+    max: samples.at(-1),
+  });
+}
 
 // 4. Does the event loop stay free while the work runs?
 //
@@ -313,7 +414,20 @@ server.close();
 // 6. Report.
 if (json) {
   process.stdout.write(
-    `${JSON.stringify({ rows, timerLateness: { kit64KiB: kitLag64, kit1MiB: kitLag1MiB, rawAes1MiB: rawLag, subtle1MiB: subtleLag } }, null, 2)}\n`,
+    `${JSON.stringify(
+      {
+        rows,
+        postQuantum: { signVerify: pqRows, kem: kemRows, keygen: keygenRows },
+        timerLateness: {
+          kit64KiB: kitLag64,
+          kit1MiB: kitLag1MiB,
+          rawAes1MiB: rawLag,
+          subtle1MiB: subtleLag,
+        },
+      },
+      null,
+      2,
+    )}\n`,
   );
 } else {
   const groups = [...new Set(rows.map((row) => row.group))];
@@ -333,5 +447,32 @@ if (json) {
   console.log(`  kit seal 1 MiB × 20 (Adonis, sync):         ${kitLag1MiB} ms`);
   console.log(`  raw AES-GCM 1 MiB × 20 (sync):              ${rawLag} ms`);
   console.log(`  crypto.subtle 1 MiB × 20 (threadpool):      ${subtleLag} ms`);
+  console.log('');
+  console.log('Post-quantum sign / verify (median of several batches)');
+  console.log('  type                     sign        verify      sign spread');
+  for (const row of pqRows) {
+    const fmt = (ms) => (ms >= 1 ? `${ms.toFixed(1)} ms` : `${(ms * 1000).toFixed(0)} µs`);
+    console.log(
+      `  ${row.type.padEnd(22)} ${fmt(row.signMs).padStart(9)}  ${fmt(row.verifyMs).padStart(10)}   ${row.signSpread.map(fmt).join(' – ')}`,
+    );
+  }
+  console.log('');
+  console.log('Post-quantum ML-KEM operate (median of 5 batches of 200)');
+  console.log('  type                     encapsulate   decapsulate');
+  for (const row of kemRows) {
+    const fmt = (ms) => `${(ms * 1000).toFixed(0)} µs`;
+    console.log(
+      `  ${row.type.padEnd(22)} ${fmt(row.encapsulateMs).padStart(10)}   ${fmt(row.decapsulateMs).padStart(11)}`,
+    );
+  }
+  console.log('');
+  console.log('Post-quantum keygen');
+  console.log('  type                     p50         p95         max');
+  for (const row of keygenRows) {
+    const fmt = (ms) => (ms >= 1 ? `${ms.toFixed(1)} ms` : `${(ms * 1000).toFixed(0)} µs`);
+    console.log(
+      `  ${row.type.padEnd(22)} ${fmt(row.p50).padStart(9)}  ${fmt(row.p95).padStart(10)}  ${fmt(row.max).padStart(10)}`,
+    );
+  }
   console.log('');
 }

@@ -73,4 +73,41 @@ describe('post-quantum public keys', () => {
     });
     expect(sealed.publicKey).not.toEqual(tampered.publicKey);
   });
+
+  it('reports the stored half only for a store that withholds material, and never as a gate', async () => {
+    // The federated console reads another app's tables read-only and blanks `sealed`; it still has
+    // to display a key. That fallback must be confined to the read-only view: the moment the same
+    // version is asked to perform an operation, the real material is opened and re-derived.
+    const crypto = memoryCrypto();
+    await crypto.service.createKey(crypto.principal, { name: 'pqpub', type: 'ml-kem-768' });
+    const version = (await crypto.store.versions(crypto.principal.partition, 'pqpub'))[0]!;
+    const genuine = version.publicKey;
+    if (genuine === undefined) throw new Error('expected a public half');
+
+    const attacker = generateMaterial('ml-kem-768');
+    if (attacker.kind !== 'ml-kem-768') throw new Error('unreachable');
+    const swapped = {
+      ...version,
+      sealed: '', // what the federated console's readOnlyCryptoStore does
+      publicKey: {
+        kty: 'AKP' as const,
+        alg: 'ml-kem-768' as const,
+        x: attacker.publicKey,
+        kid: version.kid ?? '',
+      },
+    };
+    crypto.store.versions = async () => [swapped as never];
+    crypto.store.version = async () => swapped as never;
+
+    // The view may report the column as-is, because there is nothing to derive from ...
+    const view = await crypto.service.getKey(crypto.principal, 'pqpub');
+    expect(view.versions[0]?.publicKey).toEqual(swapped.publicKey);
+
+    // ... but an operation never trusts it: with no material to open, the key is unreadable.
+    await expect(
+      crypto.service.encapsulate(crypto.principal, { key: 'pqpub' }),
+    ).rejects.toMatchObject({
+      code: 'unreadable',
+    });
+  });
 });

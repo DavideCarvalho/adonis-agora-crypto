@@ -130,12 +130,16 @@ const { ciphertext } = await crypto.rewrap({
 // PQ -> PQ, and PQ -> classical, work the same way
 ```
 
-:::warning You cannot encrypt under a KEM key
+:::warning You cannot encrypt payloads under a KEM key
 
-`encrypt` and `generateDataKey` refuse an ML-KEM key (`unsupported`). The only ways to write to one
-are `rewrap({ toKey })` from an existing ciphertext, and the browser's `sealPqTo`. Plan the cutover
-around that: there is no "start sealing new rows under the KEM key" step, because the verb does not
-exist.
+`encrypt` and `generateDataKey` refuse an ML-KEM key (`unsupported`), by design: a KEM produces a
+shared secret, and this API does not hide an AEAD inside it. The only ways to put a value under a KEM
+key are `rewrap({ toKey })` from an existing ciphertext, and the browser's `sealPqTo`.
+
+This has a direct consequence for a cutover, and it is the part that is easy to get wrong: **a KEM
+key cannot be the key your application keeps writing new rows under.** It can only hold values that
+already exist somewhere else. So migrate to a KEM key only for data you are done creating, or keep an
+AES key as the live write key and use the KEM key alongside it — not instead of it.
 
 :::
 
@@ -145,14 +149,30 @@ Migration runbook:
 2. Keep writing under the current key as usual — nothing changes yet.
 3. `rewrap` existing ciphertexts to the destination, in batches, at whatever rate your database
    tolerates. Each result is a new envelope bound to the destination; store it where the old value
-   was.
-4. Point the **read** path at the destination key name before you stop writing to the old one.
+   was. **Only migrate rows you have stopped writing to.**
+4. Point the **read** path at the destination key name.
 5. Raise `minDecryptionVersion` on the old key once nothing reads it.
-6. Delete the old key.
+6. Delete the old key **only if nothing still writes under it**. If your application still creates
+   rows, you cannot delete it: an ML-KEM destination cannot take over that job.
 
 After a rewrap, reads use the destination key name: `decrypt({ key: 'orders-pq', ciphertext })`.
 Reads under an ML-KEM key work fine — `rewrap` writes `agora:kw1`, which `decrypt` opens with that
 key. It is `encrypt` that a KEM key refuses, not `decrypt`.
+
+### Migrating envelope-encrypted payloads
+
+The common shape is not "rewrap the row", it is "rewrap the **data key** the row is encrypted with".
+That works for a KEM destination, and it is what lets the payload itself stay untouched:
+
+```ts
+// The row's data key is wrapped under the AES key.
+const { plaintext: dataKey, wrapped } = await crypto.generateDataKey({ key: 'orders' })
+
+// Move the wrapped data key onto the KEM key; the payload never comes back to the server.
+const moved = await crypto.rewrap({ key: 'orders', toKey: 'orders-pk', ciphertext: wrapped })
+const { plaintext: recovered } = await crypto.decrypt({ key: 'orders-pk', ciphertext: moved.ciphertext })
+// recovered === dataKey — unwrap it wherever the payload is decrypted.
+```
 
 Capabilities: a cross-key rewrap needs `crypto:rewrap` and `crypto:decrypt` on the source and
 `crypto:rewrap` and `crypto:encrypt` on the destination. It does **not** grant `decrypt` on the
@@ -255,73 +275,63 @@ Always store the algorithm beside the material. Never infer it from the bytes.
 :::
 
 A browser-generated ML-KEM or ML-DSA pair cannot be imported by the server: noble does not expose
-the seed. That is fine when the device holds the key (the server encapsulates to it and verifies its
-signatures). When the server must hold it, create the key on the server and import it into the
+the seed. That is fine when the device holds the key and the server only needs to *verify its
+signatures* or *publish its half* — `encapsulate({ key })` always uses the server's own sealed
+material and never takes a foreign public key, so a browser-held KEM key is sealed to by the browser,
+not by the server. When the server must hold the key, create it on the server and import it into the
 browser with `pqKeyPairFromSeed`.
 
 ## Cost
 
-SLH-DSA signing is the slow path, and the `s` sets are an order of magnitude slower than the `f`
-sets.
+PQ signing is the expensive path, and it is not close to AES. Rather than reproduce a table of
+numbers from one machine, run it yourself:
 
-These numbers come from five separate benchmark runs on **one shared vCPU**, which is a noisy
-machine: the same type can measure twice as fast in one run as in the next. Each cell is therefore the
-**range across those runs**, not a number to build a budget on. Run `pnpm bench` on your own hardware
-before you size anything.
+```sh
+pnpm bench          # includes the PQ sign/verify, KEM and keygen sections
+pnpm bench --json   # the same numbers as JSON
+```
 
-| Type | Sign | Verify |
+The figures below come from that bench on a **loaded, shared one-vCPU box** (a container with a high
+load average, so they are inflated and vary up to ~2× between runs). They are useful for the order of
+magnitude and for the shape of the cost — not as a budget for your hardware.
+
+| Family | Sign | Verify |
 | --- | --- | --- |
-| `ml-dsa-44` | 0.6–1.7 ms | 0.1–0.3 ms |
-| `ml-dsa-65` | 0.9–2.3 ms | 0.2–0.3 ms |
-| `ml-dsa-87` | 1–4.5 ms | 0.3–0.4 ms |
-| `slh-dsa-sha2-128f` | 12–30 ms | 0.8–4 ms |
-| `slh-dsa-sha2-192f` | 21–26 ms | 1.3–1.5 ms |
-| `slh-dsa-sha2-256f` | 45–64 ms | 1.5–1.9 ms |
-| `slh-dsa-shake-128f` | 33–41 ms | 2.1–3.3 ms |
-| `slh-dsa-shake-192f` | 54–76 ms | 2.9–3.3 ms |
-| `slh-dsa-shake-256f` | 108–138 ms | 3.0–3.1 ms |
+| ML-DSA (`ml-dsa-44/65/87`) | 1–5 ms | 0.3–1 ms |
+| SLH-DSA `-f` (fast signing) | 15–250 ms | 1–9 ms |
+| SLH-DSA `-s` (small signature) | 0.3–2.3 s | 1–5 ms |
 
-| Type | Sign | Verify |
+Key generation is cheaper than signing, but its tail is what ruins an event loop:
+
+| Family | p50 | p95 |
 | --- | --- | --- |
-| `slh-dsa-sha2-128s` | 280–400 ms | 0.3–0.9 ms |
-| `slh-dsa-sha2-192s` | 510–850 ms | 0.6–0.7 ms |
-| `slh-dsa-sha2-256s` | 480–700 ms | 0.8–0.9 ms |
-| `slh-dsa-shake-128s` | 840–1400 ms | 0.7–1.1 ms |
-| `slh-dsa-shake-192s` | 1320–1650 ms | 1.1–2.1 ms |
-| `slh-dsa-shake-256s` | 1070–2000 ms | 1.6–2.1 ms |
+| `ml-kem-*`, `ml-dsa-*`, `slh-dsa-*-f` | under 1 ms | under 20 ms |
+| `slh-dsa-*-s` | 50–450 ms | up to ~1.5 s |
 
 What is reliable across every run, and what is not:
 
-- **Order of magnitude is reliable.** ML-DSA signs in single-digit milliseconds; SLH-DSA `f` in tens
-  of milliseconds; SLH-DSA `s` in hundreds of milliseconds to ~2 s.
-- **Verify is cheap everywhere**, under 5 ms even for a ~50 KB hash-based signature. Only signing is
-  expensive.
-- **The fine ordering inside a family is not reliable here.** `sha2-256s` measures faster than
-  `sha2-192s` in some runs, and `sha2-128f` has spanned 12–30 ms. Those gaps are smaller than this
-  box's noise. Do not pick a parameter set from these micro-differences; pick by security level and
-  signature size.
+- **Order of magnitude is reliable.** ML-DSA signs in single-digit milliseconds, SLH-DSA `f` in tens
+  to low hundreds of milliseconds, SLH-DSA `s` in tenths of a second to over two.
+- **Verification is cheap everywhere**, single-digit milliseconds even for a ~50 KB hash-based
+  signature. Only signing and key generation are expensive.
+- **The ordering inside a family is not reliable on a shared box.** On this machine
+  `slh-dsa-sha2-256s` has measured faster than `slh-dsa-sha2-192s`, and `slh-dsa-shake-128s` faster
+  than `sha2-192s`, which cannot both be properties of the algorithms. Do not pick a parameter set
+  from micro-benchmarks; pick by security level and signature size, then measure on your hardware.
 
-Key generation is much cheaper, and its tail is what matters for an event loop (40 samples per type):
-
-| Type | p50 | p95 | max |
-| --- | --- | --- | --- |
-| `ml-kem-*`, `ml-dsa-*`, `slh-dsa-*-f` | ≤ 7 ms | ≤ 14 ms | ≤ 16 ms |
-| `slh-dsa-sha2-128s` / `-192s` / `-256s` | 36–55 ms | 87–163 ms | ≤ 165 ms |
-| `slh-dsa-shake-128s` | 187 ms | 803 ms | 1125 ms |
-| `slh-dsa-shake-192s` | 173 ms | 705 ms | 727 ms |
-| `slh-dsa-shake-256s` | 98 ms | 192 ms | 221 ms |
-
-So `createKey` for the slowest SLH-DSA sets can stall a request for the better part of a second, and
-the tail reaches over a second. Create those keys out of band.
+Key generation matters because it happens inside a request when you call `createKey` or `rotateKey`.
+For the `s` sets, and especially the SHAKE ones, that can stall for the better part of a second. Create
+and rotate those keys out of band; the `f` sets, `ml-kem` and `ml-dsa` are cheap enough to do inline.
 
 The server runs PQ sign and verify on the libuv threadpool, so a slow signature does not freeze the
-event loop — but it does occupy a thread for up to ~2 s, which is a real ceiling on how many SLH-DSA
-`-s` signatures one process can produce per second.
+event loop — but it does occupy a thread for the duration, which is a real ceiling on how many SLH-DSA
+`-s` signatures one process can produce per second. The signing batch is capped at 10 for that reason;
+the code's budget is 1.6–2.6 s per signature, which is pessimistic on fast hardware and realistic on
+slow.
 
-Use `ml-dsa-65` for anything on a request path: single-digit milliseconds, every run. Reserve SLH-DSA
-for long-lived material signed rarely — a firmware manifest, a root of trust — where its different
-hardness assumptions are worth the cost. If you do want hash-based signatures on a request path,
-prefer an `f` parameter set (tens of milliseconds) over an `s` set (hundreds to ~2000 ms).
+Use `ml-dsa-65` for anything on a request path. Reserve SLH-DSA for material signed rarely — a
+firmware manifest, a root of trust — where its different hardness assumptions are worth the cost. If
+you do want hash-based signatures on a request path, prefer an `f` parameter set.
 
 ## See also
 

@@ -7,3 +7,6 @@ coverage/
 .env
 .env.local
 packages/*/test/**/tmp/
+
+# Left behind by test/unit/stubs.spec.ts when a run is interrupted
+packages/adonis/test/unit/.tmp_migration_*

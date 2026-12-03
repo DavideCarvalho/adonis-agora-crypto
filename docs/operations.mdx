@@ -92,11 +92,15 @@ const { valid } = await crypto.verify({ key: 'webhooks', message: body, signatur
 - `signature` is `agora:sig1:<kid>:<signature>`, verifiable with the crypto kit's `verify()` and the
   key's public JWK. A PQ key emits `agora:sig2:<key>:<version>:<base64url>` instead; the version is
   in the envelope so verification does not try every version (SLH-DSA signatures reach ~50 KB).
-- `verify` answers `{ valid }` and never throws for a *rejected* signature. It accepts every
-  version's public key, so a rotation does not invalidate signatures made before it.
-- It **does** throw for a malformed envelope or a broken key — for `ed25519`, and for PQ keys, where
-  a value that is not an `agora:sig2` envelope is `invalid`. Only "this signature does not verify" is
-  `{ valid: false }`; anything that is not a signature at all is an error.
+- `verify` accepts every version's public key, so a rotation does not invalidate signatures made
+  before it.
+- **The two families answer malformed input differently, and this matters if you branch on it.**
+  `ed25519` returns `{ valid: false }` for anything that is not a well-formed `agora:sig1` envelope —
+  a wrong prefix, a bad kid, bad base64, an empty string. It throws only when the keyring cannot be
+  opened. A PQ key instead **throws** (`invalid`) for a value that is not an `agora:sig2` envelope
+  for that key, and `unreadable` for material it cannot open, because a 50 KB PQ signature is
+  expensive enough that silently swallowing a structural error would hide real bugs.
+- In both cases `{ valid: false }` means exactly "this signature does not verify".
 
 ## encapsulate / decapsulate (KEM)
 
@@ -125,17 +129,18 @@ base64url HMAC-SHA256 with the latest version of an `hmac-sha256` key.
 
 ```ts
 const published = await crypto.keys.publicKey('inbox')   // X25519: seal to it
-const all = await crypto.jwks('webhooks')                // every version, newest first
 ```
 
-`publicKey` returns a union: an `x25519`/`ed25519` key answers `{ key, type, kid, jwk, jwks }`, a
-post-quantum key answers `{ key, type, kid, publicKey }` with raw base64url bytes. Narrow with
-`'jwk' in published` / `'publicKey' in published`.
+`publicKey` returns a union: an `x25519`/`ed25519` key answers `{ key, type, kid, jwk, jwks }` — the
+single JWK and every version as a JWKS — while a post-quantum key answers
+`{ key, type, kid, publicKey }` with raw base64url bytes. Narrow with `'jwk' in published` /
+`'publicKey' in published`.
 
-A caller can seal with the classical public JWK through the crypto kit:
+The package does not re-export the crypto kit's `sealTo`: it lives in the kit copy each app already
+has (`#lib/crypto-kit/index.js` in a generated app), so a caller seals with the JWK it was given:
 
 ```ts
-import { sealTo } from '@adonis-agora/crypto/…' // or the app's own crypto-kit copy
+import { sealTo } from '#lib/crypto-kit/index.js'
 
 if ('jwk' in published) {
   const sealed = sealTo(published.jwk, 'only the server opens this')

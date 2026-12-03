@@ -43,8 +43,8 @@ import {
   SIGNING_KEY_TYPES,
   type SignInput,
   type SignResult,
-  sealScope,
   type StoredPublicKey,
+  sealScope,
   type VerifyInput,
   type VerifyResult,
   type Whoami,
@@ -452,11 +452,22 @@ export class CryptoService {
     };
   }
 
-  /** The published half of one version, or `undefined` when its material will not open. */
+  /**
+   * The published half of one version. Normally derived from the sealed material, so a swapped
+   * `public_key` column is never served as a trust anchor.
+   *
+   * The one exception is a store that deliberately withholds material: the federated console reads
+   * another app's tables read-only and blanks `sealed` on the way in. There is nothing to derive
+   * from, and refusing to show a half would leave that console unable to display any key at all —
+   * so when (and only when) the version arrived without sealed material, the stored column is
+   * reported as-is. That reader is the console's own display path; an operation always re-opens the
+   * real material and re-derives, so this fallback cannot become a trust decision.
+   */
   async #derivedPublicKey(
     record: CryptoKeyRecord,
     version: CryptoKeyVersionRecord,
   ): Promise<StoredPublicKey | undefined> {
+    if (version.sealed === '') return version.publicKey;
     const material = await this.#material(record, version).catch(() => undefined);
     if (material === undefined) return undefined;
     if (material.kind === 'x25519' || material.kind === 'ed25519') {
