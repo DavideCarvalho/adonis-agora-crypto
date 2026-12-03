@@ -378,20 +378,27 @@ describe('published keys never come from the unsealed column', () => {
   });
 });
 
-describe('rewrap migration guard', () => {
-  it('refuses toKey loudly instead of returning ok for a migration it did not do', async () => {
+describe('rewrap migration', () => {
+  it('migrates to another key instead of returning ok for a no-op', async () => {
     const { service, principal } = memoryCrypto();
     await service.createKey(principal, { name: 'a', type: 'aes256-gcm' });
     await service.createKey(principal, { name: 'b', type: 'aes256-gcm' });
     const wrapped = await service.encrypt(principal, { key: 'a', plaintext: 'secret' });
-    // Until Task 6 lands, asking to migrate must not answer `ok` with a ciphertext still bound to `a`.
-    await expect(
-      service.rewrap(principal, { key: 'a', ciphertext: wrapped.ciphertext, toKey: 'b' }),
-    ).rejects.toMatchObject({ code: 'unsupported' });
-    // And a destination that does not exist is not silently accepted either.
+    const moved = await service.rewrap(principal, {
+      key: 'a',
+      ciphertext: wrapped.ciphertext,
+      toKey: 'b',
+    });
+    // The result must be bound to the destination, not silently left under the source.
+    expect(moved).toMatchObject({ key: 'b', version: 1 });
+    expect(moved.ciphertext).not.toBe(wrapped.ciphertext);
+    expect(
+      (await service.decrypt(principal, { key: 'b', ciphertext: moved.ciphertext })).plaintext,
+    ).toBe('secret');
+    // A destination that does not exist is refused.
     await expect(
       service.rewrap(principal, { key: 'a', ciphertext: wrapped.ciphertext, toKey: 'ghost' }),
-    ).rejects.toMatchObject({ code: 'unsupported' });
+    ).rejects.toMatchObject({ code: 'not_found' });
     // Plain same-key rewrap still works.
     expect(
       await service.rewrap(principal, { key: 'a', ciphertext: wrapped.ciphertext }),

@@ -78,8 +78,17 @@ import {
   sealMaterial,
   symmetricKeyOf,
 } from './material.js';
-import { buildKct, buildSig2, readKct, readSig2 } from './pq_wire.js';
-import { decapsulatePq, encapsulatePq, signPqAsync, verifyPqAsync } from './pqc.js';
+import {
+  buildKct,
+  buildKw,
+  buildSig2,
+  readKct,
+  readKw,
+  readSig2,
+  unwrapKem,
+  wrapKem,
+} from './pq_wire.js';
+import { decapsulatePq, encapsulatePq, kemAeadKey, signPqAsync, verifyPqAsync } from './pqc.js';
 
 /** Who is asking: derived from a verified token, never from the request body. */
 export interface CryptoPrincipal {
@@ -934,40 +943,17 @@ export class CryptoService {
       cryptoScope('encrypt', name),
       async () => {
         const record = await this.#keyRecord(principal, name);
+        // `ENCRYPTION_KEY_TYPES` is what makes a KEM key refuse a plaintext: `#seal` can wrap under
+        // one, but only `rewrap` may ask it to.
         this.#assertType(record, ENCRYPTION_KEY_TYPES, 'encrypt');
         const plaintext = assertPlaintext(input.plaintext);
         const aad = assertAad(input.aad);
         const chosen = await this.#versionFor(record, input.version);
         const material = await this.#material(record, chosen);
-        if (record.type === 'x25519') {
-          if (material.kind !== 'x25519') {
-            throw new CryptoError('unreadable', `crypto: "${name}" is not an X25519 key`);
-          }
-          return {
-            result: {
-              key: name,
-              version: chosen.version,
-              ciphertext: sealTo(material.publicKey, plaintext, {
-                ...(aad !== undefined ? { aad } : {}),
-              }),
-            },
-            version: chosen.version,
-            bytes: Buffer.byteLength(plaintext),
-          };
-        }
-        if (material.kind !== 'aes256-gcm') {
-          throw new CryptoError('unreadable', `crypto: "${name}" is not an AES-256-GCM key`);
-        }
+        // Every ciphertext write goes through `#seal`, so `encrypt` and `rewrap` cannot drift.
+        const ciphertext = await this.#seal(name, record, chosen, material, plaintext, aad);
         return {
-          result: {
-            key: name,
-            version: chosen.version,
-            ciphertext: sealAead(material.key, plaintext, {
-              key: name,
-              version: chosen.version,
-              ...(aad !== undefined ? { aad } : {}),
-            }),
-          },
+          result: { key: name, version: chosen.version, ciphertext },
           version: chosen.version,
           bytes: Buffer.byteLength(plaintext),
         };
@@ -976,12 +962,55 @@ export class CryptoService {
     );
   }
 
+  /**
+   * Seals a plaintext under one version's material. The single place that knows every envelope:
+   * `agora:pk1` for X25519, `agora:ct1` for AES-256-GCM, `agora:kw1` for a KEM key. Everything that
+   * writes ciphertext goes through here, so `encrypt` and `rewrap` cannot drift apart.
+   */
+  async #seal(
+    name: string,
+    record: CryptoKeyRecord,
+    version: CryptoKeyVersionRecord,
+    material: KeyMaterial,
+    plaintext: string,
+    aad: string | undefined,
+  ): Promise<string> {
+    if (material.kind === 'x25519') {
+      if (record.type !== 'x25519') {
+        throw new CryptoError('unreadable', `crypto: "${name}" is not an X25519 key`);
+      }
+      return sealTo(material.publicKey, plaintext, { ...(aad !== undefined ? { aad } : {}) });
+    }
+    if (material.kind === 'aes256-gcm') {
+      if (record.type !== 'aes256-gcm') {
+        throw new CryptoError('unreadable', `crypto: "${name}" is not an AES-256-GCM key`);
+      }
+      return sealAead(material.key, plaintext, {
+        key: name,
+        version: version.version,
+        ...(aad !== undefined ? { aad } : {}),
+      });
+    }
+    if ('seed' in material && isKemKeyType(material.kind)) {
+      const kind = material.kind;
+      const publicKey = material.publicKey;
+      const { ciphertext, sharedSecret } = await pqCall('encapsulation', () =>
+        encapsulatePq(kind, publicKey),
+      );
+      const key = kemAeadKey(sharedSecret, { key: name, version: version.version, type: kind });
+      const payload = wrapKem(key, plaintext, { key: name, version: version.version, aad });
+      return buildKw(name, version.version, ciphertext, payload);
+    }
+    throw new CryptoError('unsupported', `crypto: ${record.type} cannot wrap data`);
+  }
+
   async #open(
     principal: CryptoPrincipal,
     input: { key: string; ciphertext: string; aad?: string | undefined },
   ): Promise<{ record: CryptoKeyRecord; version: CryptoKeyVersionRecord; plaintext: string }> {
     const record = await this.#keyRecord(principal, input.key);
-    this.#assertType(record, ENCRYPTION_KEY_TYPES, 'decrypt');
+    // KEM keys open `agora:kw1:` payloads; they are not usable by `encrypt`.
+    this.#assertType(record, [...ENCRYPTION_KEY_TYPES, ...KEM_KEY_TYPES], 'decrypt');
     const ciphertext = assertString(input.ciphertext, 'ciphertext');
     const aad = assertAad(input.aad);
     let versionNumber: number | undefined;
@@ -999,6 +1028,12 @@ export class CryptoService {
         );
       }
       versionNumber = found.version;
+    } else if (isKemKeyType(record.type)) {
+      const parsed = readKw(ciphertext);
+      if (parsed.key !== record.name) {
+        throw new CryptoError('invalid', `crypto: the ciphertext belongs to key "${parsed.key}"`);
+      }
+      versionNumber = parsed.version;
     } else {
       const parsed = readCiphertext(ciphertext);
       if (!parsed) throw new CryptoError('invalid', 'crypto: not an agora:ct1 ciphertext');
@@ -1035,7 +1070,27 @@ export class CryptoService {
       }
     }
     if (material.kind !== 'aes256-gcm') {
-      throw new CryptoError('unreadable', `crypto: "${record.name}" is not an AES-256-GCM key`);
+      if (!('seed' in material) || !isKemKeyType(material.kind)) {
+        throw new CryptoError('unreadable', `crypto: "${record.name}" cannot open ciphertext`);
+      }
+      const parsed = readKw(ciphertext);
+      const kind = material.kind;
+      const seed = material.seed;
+      const shared = await pqCall('decapsulation', () => decapsulatePq(kind, parsed.kem, seed));
+      const key = kemAeadKey(shared, {
+        key: record.name,
+        version: versionNumber,
+        type: kind,
+      });
+      return {
+        record,
+        version,
+        plaintext: unwrapKem(key, parsed.payload, {
+          key: record.name,
+          version: versionNumber,
+          aad,
+        }),
+      };
     }
     return {
       record,
@@ -1184,45 +1239,47 @@ export class CryptoService {
 
   async rewrap(principal: CryptoPrincipal, input: RewrapInput): Promise<RewrapResult> {
     this.#assertPartition(principal);
-    // Task 6 replaces this with real cross-key migration. Until then, refuse loudly: a caller that
-    // asks to migrate and gets `ok` back would keep using a ciphertext bound to the wrong key.
-    if (input?.toKey !== undefined) {
-      throw new CryptoError('unsupported', 'crypto: rewrap toKey is not supported yet');
-    }
     const name = assertString(input?.key, 'key');
+    const to = input?.toKey === undefined ? undefined : assertString(input.toKey, 'toKey');
     const context = assertContext(input.context);
+    const destination = to ?? name;
+    // Migration needs to read the source and write the destination, so both sides are required.
+    const required = Array.from(
+      new Set([
+        cryptoScope('rewrap', name),
+        cryptoScope('decrypt', name),
+        cryptoScope('rewrap', destination),
+        cryptoScope('encrypt', destination),
+      ]),
+    );
     return this.#perform(
       principal,
       'rewrap',
       name,
-      [cryptoScope('rewrap', name), cryptoScope('encrypt', name), cryptoScope('decrypt', name)],
+      required,
       async () => {
         const opened = await this.#open(principal, { ...input, key: name });
-        const plaintext = opened.plaintext;
-        const latest = await this.#versionFor(opened.record, undefined);
-        const material = await this.#material(opened.record, latest);
-        const aad = assertAad(input.aad);
-        let ciphertext: string;
-        if (material.kind === 'x25519') {
-          ciphertext = sealTo(material.publicKey, plaintext, {
-            ...(aad !== undefined ? { aad } : {}),
-          });
-        } else if (material.kind === 'aes256-gcm') {
-          ciphertext = sealAead(material.key, plaintext, {
-            key: name,
-            version: latest.version,
-            ...(aad !== undefined ? { aad } : {}),
-          });
-        } else {
-          throw new CryptoError('unreadable', `crypto: "${name}" is not an encryption key`);
-        }
+        const target = await this.#keyRecord(principal, destination);
+        const latest = await this.#versionFor(target, undefined);
+        const material = await this.#material(target, latest);
+        const ciphertext = await this.#seal(
+          destination,
+          target,
+          latest,
+          material,
+          opened.plaintext,
+          assertAad(input.aad),
+        );
         // The plaintext existed in memory for the length of this call and is never returned.
         return {
-          result: { key: name, version: latest.version, ciphertext },
+          result: { key: destination, version: latest.version, ciphertext },
           version: latest.version,
         };
       },
-      context !== undefined ? { context } : undefined,
+      {
+        ...(context !== undefined ? { context } : {}),
+        ...(to !== undefined ? { toKey: to } : {}),
+      },
     );
   }
 
