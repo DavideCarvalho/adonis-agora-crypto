@@ -4,11 +4,18 @@
  * Node server verifies with `node:crypto`.
  *
  * The wire formats are the server's: a PQ public half is raw base64url bytes (never a JWK), the
- * `kid` is the SHA-256 of those bytes, and `agora:pk2` is ML-KEM + HKDF-SHA256 + AES-256-GCM.
- * X25519 and `agora:pk1` live in `./browser.ts` and are untouched.
+ * `kid` is SHA-256 of those bytes, and `agora:pk2` is ML-KEM + HKDF-SHA256 + AES-256-GCM. X25519
+ * and `agora:pk1` live in `./browser.ts` and are untouched.
  */
 
-import type { PqKeyType, PqSigningKeyType } from '@adonis-agora/crypto-core';
+import {
+  isKemKeyType,
+  isPqSigningKeyType,
+  type KemKeyType,
+  type PqKeyType,
+  type PqPublicKey,
+  type PqSigningKeyType,
+} from '@adonis-agora/crypto-core';
 import { gcm } from '@noble/ciphers/aes.js';
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -33,54 +40,66 @@ import { fromBase64Url, toBase64Url } from './browser.js';
 
 const SEALED_PREFIX = 'agora:pk2:';
 
-/**
- * The `kid` grammar. A PQ `kid` is base64url (the SHA-256 of the public bytes), so it never
- * contains the `:` that separates `agora:pk2` fields. The server publishes the same digest with a
- * `pq1:` prefix; {@link serverKidOf} adds it.
- */
 const KID = /^[A-Za-z0-9._-]{1,128}$/;
 const SERVER_KID_PREFIX = 'pq1:';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-const KEM_ALGORITHMS: Record<string, MLKEM> = {
-  'ml-kem-512': ml_kem512,
-  'ml-kem-768': ml_kem768,
-  'ml-kem-1024': ml_kem1024,
-};
+/**
+ * Algorithm tables are `Map`s, not plain objects: an object lookup answers `Object` for
+ * `'constructor'`/`'toString'`, which would let an unknown algorithm sail past a truthiness check
+ * and fail later (or, for `verify`, silently return `false`).
+ */
+const KEM_ALGORITHMS = new Map<KemKeyType, MLKEM>([
+  ['ml-kem-512', ml_kem512],
+  ['ml-kem-768', ml_kem768],
+  ['ml-kem-1024', ml_kem1024],
+]);
 
-const SIGNING_ALGORITHMS: Record<string, DSA | SphincsSigner> = {
-  'ml-dsa-44': ml_dsa44,
-  'ml-dsa-65': ml_dsa65,
-  'ml-dsa-87': ml_dsa87,
-  'slh-dsa-sha2-128f': slh_dsa_sha2_128f,
-  'slh-dsa-sha2-128s': slh_dsa_sha2_128s,
-  'slh-dsa-sha2-192f': slh_dsa_sha2_192f,
-  'slh-dsa-sha2-192s': slh_dsa_sha2_192s,
-  'slh-dsa-sha2-256f': slh_dsa_sha2_256f,
-  'slh-dsa-sha2-256s': slh_dsa_sha2_256s,
-  'slh-dsa-shake-128f': slh_dsa_shake_128f,
-  'slh-dsa-shake-128s': slh_dsa_shake_128s,
-  'slh-dsa-shake-192f': slh_dsa_shake_192f,
-  'slh-dsa-shake-192s': slh_dsa_shake_192s,
-  'slh-dsa-shake-256f': slh_dsa_shake_256f,
-  'slh-dsa-shake-256s': slh_dsa_shake_256s,
-};
+const SIGNING_ALGORITHMS = new Map<PqSigningKeyType, DSA | SphincsSigner>([
+  ['ml-dsa-44', ml_dsa44],
+  ['ml-dsa-65', ml_dsa65],
+  ['ml-dsa-87', ml_dsa87],
+  ['slh-dsa-sha2-128f', slh_dsa_sha2_128f],
+  ['slh-dsa-sha2-128s', slh_dsa_sha2_128s],
+  ['slh-dsa-sha2-192f', slh_dsa_sha2_192f],
+  ['slh-dsa-sha2-192s', slh_dsa_sha2_192s],
+  ['slh-dsa-sha2-256f', slh_dsa_sha2_256f],
+  ['slh-dsa-sha2-256s', slh_dsa_sha2_256s],
+  ['slh-dsa-shake-128f', slh_dsa_shake_128f],
+  ['slh-dsa-shake-128s', slh_dsa_shake_128s],
+  ['slh-dsa-shake-192f', slh_dsa_shake_192f],
+  ['slh-dsa-shake-192s', slh_dsa_shake_192s],
+  ['slh-dsa-shake-256f', slh_dsa_shake_256f],
+  ['slh-dsa-shake-256s', slh_dsa_shake_256s],
+]);
 
-const kemOf = (alg: PqKeyType): MLKEM => {
-  const entry = KEM_ALGORITHMS[alg];
-  if (!entry) throw new Error(`crypto: ${alg} is not a KEM algorithm`);
-  return entry;
-};
+function kemEntry(alg: unknown): { alg: KemKeyType; kem: MLKEM } {
+  // The core guard is the only authority on what a KEM type is; never index the map first.
+  if (!isKemKeyType(alg)) throw new Error(`crypto: ${String(alg)} is not a KEM algorithm`);
+  const kem = KEM_ALGORITHMS.get(alg);
+  if (!kem) throw new Error(`crypto: ${String(alg)} is not a KEM algorithm`);
+  return { alg, kem };
+}
 
-const signerOf = (alg: PqKeyType) => {
-  const entry = SIGNING_ALGORITHMS[alg];
-  if (!entry) throw new Error(`crypto: ${alg} is not a signature algorithm`);
-  return entry;
-};
+function signerEntry(alg: unknown): { alg: PqSigningKeyType; signer: DSA | SphincsSigner } {
+  if (!isPqSigningKeyType(alg)) {
+    throw new Error(`crypto: ${String(alg)} is not a signature algorithm`);
+  }
+  const signer = SIGNING_ALGORITHMS.get(alg);
+  if (!signer) throw new Error(`crypto: ${String(alg)} is not a signature algorithm`);
+  return { alg, signer };
+}
 
-const isKem = (alg: PqKeyType): boolean => KEM_ALGORITHMS[alg] !== undefined;
+/** The private-material length each algorithm expects, in bytes. */
+function privateLength(alg: PqKeyType, algorithm: DSA | SphincsSigner | MLKEM): number {
+  // ML-KEM and ML-DSA take a `raw-seed` (the server's format); SLH-DSA has no seed expansion on
+  // either side, so its private blob *is* the expanded key.
+  return alg.startsWith('slh-dsa-')
+    ? (algorithm.lengths.secretKey ?? 0)
+    : (algorithm.lengths.seed ?? 0);
+}
 
 function random(length: number): Uint8Array {
   const bytes = new Uint8Array(length);
@@ -99,9 +118,9 @@ export interface BrowserPqKeyPair {
   /** Base64url of the raw public key. */
   publicKey: string;
   /**
-   * Base64url private material. This is noble's expanded secret key for every algorithm: Node's
-   * `raw-seed` export does not exist for SLH-DSA and is a different byte length, so the seed is
-   * not a portable interchange format. Use {@link pqKeyPairFromSeed} to import a server seed.
+   * Base64url private material: noble's expanded secret key. Node's `raw-seed` export does not
+   * exist for SLH-DSA and is a different length for the others, so a seed is not a portable
+   * interchange format. Use {@link pqKeyPairFromSeed} to import server material.
    */
   secretKey: string;
 }
@@ -111,42 +130,41 @@ export function serverKidOf(publicKey: string): string {
   return `${SERVER_KID_PREFIX}${toBase64Url(sha256(fromBase64Url(publicKey)))}`;
 }
 
-/** Strips the server's `pq1:` prefix, so either form of a `<kid>` is accepted as input. */
+/** Strips the server's `pq1:` prefix, so either form of a kid is accepted as input. */
 function localKid(kid: string): string {
   return kid.startsWith(SERVER_KID_PREFIX) ? kid.slice(SERVER_KID_PREFIX.length) : kid;
+}
+
+/** The kid a raw public key hashes to, unprefixed: the form the `agora:pk2` header carries. */
+function kidOfRaw(publicKey: string): string {
+  return toBase64Url(sha256(fromBase64Url(publicKey)));
 }
 
 /**
  * Generates a PQ key pair in the browser.
  *
  * For ML-KEM and ML-DSA the optional `seed` is noble's keygen seed, which expands to exactly the
- * same keys as the server's `raw-seed`. SLH-DSA has no seed expansion on either side: its private
- * key is used directly, so a server seed (an expanded `raw-private`) must be imported with
- * {@link pqKeyPairFromSeed} rather than regenerated.
+ * same keys as the server's `raw-seed`. SLH-DSA has no seed expansion on either side, so a server
+ * blob must be imported with {@link pqKeyPairFromSeed} rather than regenerated.
  */
 export function generatePqKeyPair(
   alg: PqKeyType,
   options: { kid?: string } = {},
 ): BrowserPqKeyPair {
-  const keys = isKem(alg) ? kemOf(alg).keygen() : signerOf(alg).keygen();
+  const keys = isKemKeyType(alg) ? kemEntry(alg).kem.keygen() : signerEntry(alg).signer.keygen();
   const publicKey = toBase64Url(keys.publicKey);
-  const kid = localKid(options.kid ?? toBase64Url(sha256(keys.publicKey)));
+  const kid = localKid(options.kid ?? kidOfRaw(publicKey));
   if (!KID.test(kid)) throw new Error('crypto: kid must match [A-Za-z0-9._-]{1,128}');
-  return {
-    alg,
-    kid,
-    publicKey,
-    secretKey: toBase64Url(keys.secretKey),
-  };
+  return { alg, kid, publicKey, secretKey: toBase64Url(keys.secretKey) };
 }
 
 /**
  * Rebuilds a browser pair from material the server exported: `seed` is the server's private blob
- * (`raw-seed` for ML-KEM/ML-DSA, expanded `raw-private` for SLH-DSA) and `publicKey` the raw half.
+ * (`raw-seed` for ML-KEM/ML-DSA, expanded `raw-private` for SLH-DSA).
  *
- * The two are cross-checked, so a mismatched pair is refused instead of producing a key that signs
- * but cannot be verified. Deriving the public key from the private material is the only supported
- * direction: an attacker-supplied `publicKey` is never trusted.
+ * The public half is always derived from the private material, never supplied by the caller, and
+ * the length is checked first: a wrong-family or truncated blob is refused loudly instead of
+ * producing a pair that signs but can never verify.
  */
 export function pqKeyPairFromSeed(
   alg: PqKeyType,
@@ -154,68 +172,82 @@ export function pqKeyPairFromSeed(
   options: { kid?: string } = {},
 ): BrowserPqKeyPair {
   const privateBytes = fromBase64Url(seed);
-  const algorithm = isKem(alg) ? kemOf(alg) : signerOf(alg);
+  const algorithm = isKemKeyType(alg) ? kemEntry(alg).kem : signerEntry(alg).signer;
 
-  let secretKey: Uint8Array;
-  if (isKem(alg) || alg.startsWith('ml-dsa-')) {
-    // `raw-seed`: expand exactly like the server does.
-    secretKey = algorithm.keygen(privateBytes).secretKey;
-  } else {
-    // SLH-DSA `raw-private` is already the expanded private key.
-    secretKey = privateBytes;
+  const expected = privateLength(alg, algorithm);
+  if (privateBytes.length !== expected) {
+    throw new Error(
+      `crypto: ${alg} needs a ${expected}-byte private value, got ${privateBytes.length}`,
+    );
   }
 
-  const derived = toBase64Url(algorithm.getPublicKey(secretKey));
-  const kid = localKid(options.kid ?? toBase64Url(sha256(fromBase64Url(derived))));
+  // `raw-seed` expands; SLH-DSA's expanded private key is used as-is.
+  const secretKey =
+    isKemKeyType(alg) || alg.startsWith('ml-dsa-')
+      ? algorithm.keygen(privateBytes).secretKey
+      : privateBytes;
+
+  const publicKey = toBase64Url(algorithm.getPublicKey(secretKey));
+  const kid = localKid(options.kid ?? kidOfRaw(publicKey));
   if (!KID.test(kid)) throw new Error('crypto: kid must match [A-Za-z0-9._-]{1,128}');
-  return { alg, kid, publicKey: derived, secretKey: toBase64Url(secretKey) };
+  return { alg, kid, publicKey, secretKey: toBase64Url(secretKey) };
 }
 
-/** The public half of a pair, safe to publish: the raw bytes plus the `kid` they hash to. */
-export function publicPqKey(pair: BrowserPqKeyPair): { alg: PqKeyType; x: string; kid: string } {
-  return { alg: pair.alg, x: pair.publicKey, kid: serverKidOf(pair.publicKey) };
+/**
+ * The half to publish: exactly the server's `PqPublicKey` wire shape, so it can be stored as a
+ * `StoredPublicKey` and handed back to {@link sealPqTo}.
+ */
+export function publicPqKey(pair: BrowserPqKeyPair): PqPublicKey {
+  return { kty: 'AKP', alg: pair.alg, x: pair.publicKey, kid: serverKidOf(pair.publicKey) };
 }
 
 /** One ML-KEM encapsulation to a raw public key. The shared secret is raw bytes. */
 export function encapsulate(
-  alg: PqKeyType,
+  alg: KemKeyType,
   publicKey: string,
 ): { ciphertext: string; sharedSecret: string } {
-  const { cipherText, sharedSecret } = kemOf(alg).encapsulate(fromBase64Url(publicKey));
+  const { kem } = kemEntry(alg);
+  const { cipherText, sharedSecret } = kem.encapsulate(fromBase64Url(publicKey));
   return { ciphertext: toBase64Url(cipherText), sharedSecret: toBase64Url(sharedSecret) };
 }
 
 /**
- * Recovers a shared secret. ML-KEM has implicit rejection: a ciphertext that was not produced for
- * this key yields a *different* secret without an error, so never treat a successful decapsulation
- * as proof that the ciphertext was authentic.
+ * Recovers a shared secret as base64url, like {@link encapsulate}. ML-KEM has implicit rejection:
+ * a ciphertext that was not produced for this key yields a *different* secret without an error, so
+ * a successful decapsulation is never proof that the ciphertext was authentic.
  */
-export function decapsulate(alg: PqKeyType, ciphertext: string, secretKey: string): Uint8Array {
-  return kemOf(alg).decapsulate(fromBase64Url(ciphertext), fromBase64Url(secretKey));
+export function decapsulate(alg: KemKeyType, ciphertext: string, secretKey: string): string {
+  const { kem } = kemEntry(alg);
+  return toBase64Url(kem.decapsulate(fromBase64Url(ciphertext), fromBase64Url(secretKey)));
 }
 
 /**
  * Signs `message` and returns base64url. ML-DSA and SLH-DSA are hedged, so signing the same
  * message twice yields different bytes; both verify against the same public key.
  */
-export function sign(alg: PqKeyType, secretKey: string, message: Uint8Array): string {
-  return toBase64Url(signerOf(alg).sign(message, fromBase64Url(secretKey)));
+export function sign(alg: PqSigningKeyType, secretKey: string, message: Uint8Array): string {
+  return toBase64Url(signerEntry(alg).signer.sign(message, fromBase64Url(secretKey)));
 }
 
 /**
- * Verifies a detached signature. `false` means only "this signature does not verify"; malformed
- * input (a bad base64url blob, an unknown algorithm) throws instead, so a broken value can never be
- * mistaken for a rejected signature.
+ * Verifies a detached signature. `false` means only "this signature does not verify"; a malformed
+ * value — a bad base64url blob, an unknown algorithm, a public key of the wrong length — throws, so
+ * a broken key can never masquerade as a rejected signature.
  */
 export function verify(
-  alg: PqKeyType,
+  alg: PqSigningKeyType,
   publicKey: string,
   message: Uint8Array,
   signature: string,
 ): boolean {
-  const signer = signerOf(alg);
-  const signatureBytes = fromBase64Url(signature);
+  const { signer } = signerEntry(alg);
   const publicBytes = fromBase64Url(publicKey);
+  const expected = signer.lengths.publicKey ?? 0;
+  if (publicBytes.length !== expected) {
+    throw new Error(`crypto: ${alg} public key must be ${expected} bytes`);
+  }
+  const signatureBytes = fromBase64Url(signature);
+  // Only the signature check itself may answer `false`; noble throws on malformed encodings.
   try {
     return signer.verify(signatureBytes, message, publicBytes);
   } catch {
@@ -240,24 +272,51 @@ export interface PqSealOptions {
   aad?: string;
 }
 
+export interface PqSealRecipient {
+  alg: PqKeyType;
+  /** The published form (core's `PqPublicKey`) names the raw bytes `x`. */
+  x?: string;
+  /** The local form (`BrowserPqKeyPair`) names them `publicKey`. */
+  publicKey?: string;
+  kid: string;
+}
+
+/** The raw public bytes of a recipient, from either the published or the local shape. */
+function rawHalfOf(recipient: PqSealRecipient): string {
+  const raw = recipient.publicKey ?? recipient.x;
+  if (typeof raw !== 'string' || raw === '') {
+    throw new Error('crypto: sealPqTo() needs the raw public key of the recipient');
+  }
+  return raw;
+}
+
 /**
  * Encrypts `value` to a PQ recipient: `agora:pk2:<kid>:<kem ct>:<iv>:<tag>:<body>`, i.e. ML-KEM
  * encapsulation, HKDF-SHA256 key derivation and AES-256-GCM. The `kid` is bound into both the key
  * derivation and the AAD, so a ciphertext cannot be re-labelled to another key.
+ *
+ * `recipient` accepts either shape: a {@link BrowserPqKeyPair} (raw bytes as `publicKey`) or the
+ * published `PqPublicKey` from {@link publicPqKey} (raw bytes as `x`, `pq1:` kid). The kid is
+ * cross-checked against the public bytes: a record whose kid and half disagree would otherwise
+ * produce a ciphertext nobody can open.
  */
 export function sealPqTo(
-  recipient: Pick<BrowserPqKeyPair, 'alg' | 'publicKey' | 'kid'>,
+  recipient: PqSealRecipient,
   value: string,
   options: PqSealOptions = {},
 ): string {
-  if (!KEM_ALGORITHMS[recipient.alg]) {
-    throw new Error(`crypto: sealPqTo() needs an ML-KEM key, not ${recipient.alg}`);
-  }
-  if (!KID.test(recipient.kid) || !KID.test(localKid(recipient.kid))) {
-    throw new Error('crypto: sealPqTo() needs a kid of [A-Za-z0-9._-]{1,128}');
-  }
+  const { alg, kem } = kemEntry(recipient.alg);
+  const rawPublicKey = rawHalfOf(recipient);
   const kid = localKid(recipient.kid);
-  const { ciphertext, sharedSecret } = encapsulate(recipient.alg, recipient.publicKey);
+  if (!KID.test(kid)) throw new Error('crypto: sealPqTo() needs a kid of [A-Za-z0-9._-]{1,128}');
+  if (kid !== kidOfRaw(rawPublicKey)) {
+    throw new Error('crypto: the kid does not match the public key');
+  }
+
+  const { ciphertext, sharedSecret } = encapsulate(alg, rawPublicKey);
+  if (fromBase64Url(ciphertext).length !== (kem.lengths.cipherText ?? 0)) {
+    throw new Error('crypto: the encapsulation produced an unexpected ciphertext length');
+  }
   const key = contentKey(fromBase64Url(sharedSecret), kid, ciphertext);
   const iv = random(12);
   const sealed = gcm(key, iv, aadOf(kid, options.aad)).encrypt(encoder.encode(value));
@@ -294,14 +353,15 @@ export function openPqWith(
   if (extra.length > 0 || !KID.test(headerKid) || !kemCt || !ivPart || !tagPart) {
     throw new Error('crypto: malformed agora:pk2 value');
   }
+  const { alg, kem } = kemEntry(privateKey.alg);
+  if (fromBase64Url(kemCt).length !== (kem.lengths.cipherText ?? 0)) {
+    throw new Error('crypto: malformed agora:pk2 value (wrong KEM ciphertext length)');
+  }
   if (headerKid !== localKid(privateKey.kid)) {
     throw new Error('crypto: no PQ private key with that kid');
   }
-  if (!KEM_ALGORITHMS[privateKey.alg]) {
-    throw new Error(`crypto: agora:pk2 needs an ML-KEM key, not ${privateKey.alg}`);
-  }
 
-  const shared = decapsulate(privateKey.alg, kemCt, privateKey.secretKey);
+  const shared = fromBase64Url(decapsulate(alg, kemCt, privateKey.secretKey));
   const key = contentKey(shared, headerKid, kemCt);
   const tag = fromBase64Url(tagPart);
   const body = bodyPart ? fromBase64Url(bodyPart) : new Uint8Array(0);
@@ -314,12 +374,5 @@ export function openPqWith(
     );
   } catch {
     throw new Error('crypto: agora:pk2 value did not open (tampered, or the wrong aad)');
-  }
-}
-
-/** Narrows a key pair to the signing algorithms, for callers that keep one type per key. */
-export function assertSigningAlg(alg: PqKeyType): asserts alg is PqSigningKeyType {
-  if (!SIGNING_ALGORITHMS[alg]) {
-    throw new Error(`crypto: ${alg} is not a signature algorithm`);
   }
 }

@@ -1,14 +1,19 @@
+import { createHash } from 'node:crypto';
+import {
+  KEM_KEY_TYPES,
+  type KemKeyType,
+  PQ_SIGNING_KEY_TYPES,
+  type PqSigningKeyType,
+} from '@adonis-agora/crypto-core';
 import { describe, expect, it } from 'vitest';
 import {
-  decapsulatePq,
-  derivePqPublicKey as deriveNative,
-  derivePqPublicKey,
-  encapsulatePq,
+  decapsulatePq as nativeDecapsulate,
+  derivePqPublicKey as nativeDerive,
+  encapsulatePq as nativeEncapsulate,
   generatePqKeyPair as nativeKeygen,
-  signPq,
-  verifyPq,
+  signPq as nativeSign,
+  verifyPq as nativeVerify,
 } from '../../adonis/src/crypto/pqc.js';
-// Imported from the package surface, so the aliases the package publishes are what is tested.
 import {
   decapsulatePq as browserDecapsulate,
   encapsulatePq as browserEncapsulate,
@@ -25,73 +30,100 @@ import {
 
 const toB64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64url');
 const message = new TextEncoder().encode('laudo do paciente');
+const tampered = new TextEncoder().encode('laudo do paciente!');
+
+/** The kid the server publishes, computed the way `material.ts` does it. */
+const serverKid = (rawPublicKey: string) =>
+  `pq1:${createHash('sha256').update(Buffer.from(rawPublicKey, 'base64url')).digest('base64url')}`;
 
 describe('ML-KEM: the native seed expands identically in the browser', () => {
-  it.each(['ml-kem-512', 'ml-kem-768', 'ml-kem-1024'] as const)(
+  it.each(KEM_KEY_TYPES)(
     '%s: same public half from the same seed, and both directions decapsulate',
-    (alg) => {
+    { timeout: 30_000 },
+    (alg: KemKeyType) => {
       const native = nativeKeygen(alg);
       // The seed the server stores is noble's keygen seed: importing it must reproduce the key.
       const browser = pqKeyPairFromSeed(alg, native.seed);
       expect(browser.publicKey).toBe(native.publicKey);
-      // The kid the server publishes is pq1: + the hash of the raw half.
-      expect(serverKidOf(browser.publicKey)).toMatch(/^pq1:[A-Za-z0-9_-]{43}$/);
+      expect(serverKidOf(browser.publicKey)).toBe(serverKid(native.publicKey));
 
       // Native encapsulates, the browser decapsulates.
-      const wrapped = encapsulatePq(alg, native.publicKey);
-      expect(toB64(browserDecapsulate(alg, wrapped.ciphertext, browser.secretKey))).toBe(
+      const wrapped = nativeEncapsulate(alg, native.publicKey);
+      expect(browserDecapsulate(alg, wrapped.ciphertext, browser.secretKey)).toBe(
         wrapped.sharedSecret,
       );
 
       // The browser encapsulates, the native side decapsulates.
       const reversed = browserEncapsulate(alg, native.publicKey);
-      expect(decapsulatePq(alg, reversed.ciphertext, native.seed)).toBe(reversed.sharedSecret);
+      expect(nativeDecapsulate(alg, reversed.ciphertext, native.seed)).toBe(reversed.sharedSecret);
     },
   );
 });
 
-describe('ML-DSA and SLH-DSA: signatures cross the boundary', () => {
-  it('ML-DSA-65: a browser signature verifies natively, and vice versa', () => {
-    const native = nativeKeygen('ml-dsa-65');
-    const browser = pqKeyPairFromSeed('ml-dsa-65', native.seed);
-    expect(browser.publicKey).toBe(native.publicKey);
+describe('ML-DSA and SLH-DSA: signatures cross the boundary for every variant', () => {
+  it.each(PQ_SIGNING_KEY_TYPES)(
+    '%s: a browser signature verifies natively and a native one verifies here',
+    { timeout: 60_000 },
+    (alg: PqSigningKeyType) => {
+      const native = nativeKeygen(alg);
+      const browser = pqKeyPairFromSeed(alg, native.seed);
+      expect(browser.publicKey).toBe(native.publicKey);
+      expect(serverKidOf(browser.publicKey)).toBe(serverKid(native.publicKey));
+      // The server can derive the half from its own blob, so the cross-check agrees.
+      expect(nativeDerive(alg, native.seed)).toBe(browser.publicKey);
 
-    const browserSignature = browserSign('ml-dsa-65', browser.secretKey, message);
-    expect(verifyPq('ml-dsa-65', native.publicKey, message, browserSignature)).toBe(true);
+      const browserSignature = browserSign(alg, browser.secretKey, message);
+      expect(nativeVerify(alg, native.publicKey, message, browserSignature)).toBe(true);
 
-    const nativeSignature = signPq('ml-dsa-65', native.seed, message);
-    expect(browserVerify('ml-dsa-65', native.publicKey, message, nativeSignature)).toBe(true);
+      const nativeSignature = nativeSign(alg, native.seed, message);
+      expect(browserVerify(alg, native.publicKey, message, nativeSignature)).toBe(true);
 
-    // A changed message is rejected on both sides.
-    const tampered = new TextEncoder().encode('laudo do paciente!');
-    expect(verifyPq('ml-dsa-65', native.publicKey, tampered, browserSignature)).toBe(false);
-    expect(browserVerify('ml-dsa-65', native.publicKey, tampered, browserSignature)).toBe(false);
-  });
+      // A changed message is rejected on both sides.
+      expect(nativeVerify(alg, native.publicKey, tampered, browserSignature)).toBe(false);
+      expect(browserVerify(alg, native.publicKey, tampered, browserSignature)).toBe(false);
+    },
+  );
 
-  it('SLH-DSA: the server private blob is an expanded key, and it imports directly', () => {
-    // SLH-DSA has no seed expansion on either side, so this is the interesting case: the server's
-    // `raw-private` is the private key itself, not a seed noble must expand.
-    const native = nativeKeygen('slh-dsa-sha2-128f');
-    const browser = pqKeyPairFromSeed('slh-dsa-sha2-128f', native.seed);
-    expect(browser.publicKey).toBe(native.publicKey);
-    // And deriving from the seed on the server gives the same half, so the cross-check agrees.
-    expect(derivePqPublicKey('slh-dsa-sha2-128f', native.seed)).toBe(browser.publicKey);
-    expect(deriveNative('slh-dsa-sha2-128f', native.seed)).toBe(browser.publicKey);
-
-    const signature = browserSign('slh-dsa-sha2-128f', browser.secretKey, message);
-    expect(verifyPq('slh-dsa-sha2-128f', native.publicKey, message, signature)).toBe(true);
-  });
-
-  it('generates a usable pair in the browser with no server help, for every signing type', {
-    timeout: 60_000,
-  }, () => {
+  it('generates a usable pair in the browser with no server help', { timeout: 60_000 }, () => {
     for (const alg of ['ml-dsa-44', 'slh-dsa-shake-128s'] as const) {
       const pair = generatePqKeyPairPq(alg);
       const signature = browserSign(alg, pair.secretKey, message);
       // The server verifies a signature over a key it has never seen.
-      expect(verifyPq(alg, pair.publicKey, message, signature)).toBe(true);
+      expect(nativeVerify(alg, pair.publicKey, message, signature)).toBe(true);
       expect(browserVerify(alg, pair.publicKey, message, signature)).toBe(true);
     }
+  });
+});
+
+describe('verify: the server contract, so a broken key never reads as a bad signature', () => {
+  it('throws for a public key of the wrong length instead of answering false', () => {
+    // A 32-byte blob is a plausible truncated key; the server's verifyPq throws on it.
+    const short = toB64(new Uint8Array(32));
+    expect(() => nativeVerify('ml-dsa-65', short, message, toB64(new Uint8Array(3309)))).toThrow();
+    expect(() => browserVerify('ml-dsa-65', short, message, toB64(new Uint8Array(3309)))).toThrow(
+      /public key must be 1952 bytes/,
+    );
+  });
+
+  it('throws for an algorithm that is not a signature algorithm', () => {
+    const pair = generatePqKeyPairPq('ml-kem-768');
+    // At runtime this is reachable from untyped input; it must not answer `false` forever.
+    expect(() =>
+      browserVerify('ml-kem-768' as PqSigningKeyType, pair.publicKey, message, 'AAAA'),
+    ).toThrow(/not a signature algorithm/);
+    // A prototype key is the classic way an object lookup lies; a Map plus the core guard does not.
+    expect(() =>
+      browserVerify('constructor' as PqSigningKeyType, pair.publicKey, message, 'AAAA'),
+    ).toThrow(/not a signature algorithm/);
+  });
+
+  it('still answers false, not a throw, for a well-formed signature that does not match', () => {
+    const pair = generatePqKeyPairPq('ml-dsa-44');
+    const other = generatePqKeyPairPq('ml-dsa-44');
+    const signature = browserSign('ml-dsa-44', pair.secretKey, message);
+    // Same length, same algorithm, wrong key: this is a rejected signature, not a broken value.
+    expect(browserVerify('ml-dsa-44', other.publicKey, message, signature)).toBe(false);
+    expect(browserVerify('ml-dsa-44', pair.publicKey, tampered, signature)).toBe(false);
   });
 });
 
@@ -100,36 +132,61 @@ describe('the agora:pk2 envelope', () => {
     const pair = generatePqKeyPairPq('ml-kem-768');
     const sealed = sealPqTo(pair, 'laudo do paciente', { aad: 'grant:7' });
     expect(sealed.startsWith('agora:pk2:')).toBe(true);
-    // The plaintext is never in the envelope.
     expect(sealed).not.toContain('paciente');
     expect(sealedPqKid(sealed)).toBe(pair.kid);
     expect(openPqWith(pair, sealed, { aad: 'grant:7' })).toBe('laudo do paciente');
-    // A different aad must not open.
     expect(() => openPqWith(pair, sealed, { aad: 'grant:8' })).toThrow(/did not open/);
     expect(() => openPqWith(pair, sealed)).toThrow(/did not open/);
   });
 
-  it('refuses another key, a non-KEM algorithm and a malformed value', () => {
+  it('publishes the server wire shape, and that shape can seal to', () => {
     const pair = generatePqKeyPairPq('ml-kem-768');
-    const other = generatePqKeyPairPq('ml-kem-768');
-    const sealed = sealPqTo(pair, 'secret');
+    const published = publicPqKey(pair);
+    // Exactly core's PqPublicKey, so it can be stored as a StoredPublicKey.
+    expect(published).toEqual({
+      kty: 'AKP',
+      alg: 'ml-kem-768',
+      x: pair.publicKey,
+      kid: serverKid(pair.publicKey),
+    });
 
-    // The header kid is checked before any decapsulation, so a foreign key is refused by name.
-    expect(() => openPqWith(other, sealed)).toThrow(/no PQ private key with that kid/);
-    // A signing key cannot seal: pk2 is ML-KEM only.
+    // The published form (prefixed kid) seals, and the local form opens it. This is the
+    // publish -> seal -> open path an app actually runs.
+    const sealed = sealPqTo(published, 'laudo do paciente');
+    expect(openPqWith(pair, sealed)).toBe('laudo do paciente');
+    // The local (unprefixed) form seals to the same key.
+    expect(openPqWith(pair, sealPqTo(pair, 'again'))).toBe('again');
+  });
+
+  it('refuses a record whose kid and public key disagree', () => {
+    const victim = generatePqKeyPairPq('ml-kem-768');
+    const other = generatePqKeyPairPq('ml-kem-768');
+    // A plausible storage bug: the kid from one row, the half from another. Sealing would
+    // produce a ciphertext nobody can open, so it is refused instead.
+    expect(() => sealPqTo({ ...other, kid: victim.kid }, 'secret')).toThrow(
+      /kid does not match the public key/,
+    );
+  });
+
+  it('refuses a non-KEM algorithm and a malformed value', () => {
+    const pair = generatePqKeyPairPq('ml-kem-768');
     const signer = generatePqKeyPairPq('ml-dsa-65');
-    expect(() => sealPqTo(signer, 'secret')).toThrow(/needs an ML-KEM key/);
-    // Truncated or prefixed-wrong values are rejected, not silently opened.
+    expect(() => sealPqTo(signer, 'secret')).toThrow(/not a KEM algorithm/);
+
+    const sealed = sealPqTo(pair, 'secret');
     expect(() => openPqWith(pair, 'agora:pk1:abc')).toThrow(/not an agora:pk2 value/);
     expect(() => openPqWith(pair, 'agora:pk2:only-a-kid')).toThrow(/malformed/);
+    // A truncated KEM ciphertext is caught as malformed, not as a raw noble TypeError.
+    const truncated = sealed.split(':');
+    truncated[3] = 'AAAA';
+    expect(() => openPqWith(pair, truncated.join(':'))).toThrow(/malformed/);
+    expect(() => openPqWith(pair, [...sealed.split(':'), 'extra'].join(':'))).toThrow(/malformed/);
   });
 
   it('refuses an envelope whose header kid is not this key', () => {
     const pair = generatePqKeyPairPq('ml-kem-768');
     const sealed = sealPqTo(pair, 'secret');
-    // Round-trips with its own kid.
     expect(openPqWith(pair, sealed)).toBe('secret');
-    // A different header kid is caught before any decapsulation.
     const parts = sealed.split(':');
     parts[2] = 'attacker';
     expect(() => openPqWith(pair, parts.join(':'))).toThrow(/no PQ private key with that kid/);
@@ -142,32 +199,64 @@ describe('the agora:pk2 envelope', () => {
     const forged = sealPqTo(attacker, 'planted').split(':');
     forged[2] = victim.kid;
     const reLabelled = forged.join(':');
-    // The header now matches, so the check passes; ML-KEM's implicit rejection then yields a
-    // different secret for a ciphertext not made for this key, and the AEAD refuses it.
+    // The header now matches, so that check passes; ML-KEM's implicit rejection yields a different
+    // secret for a ciphertext not made for this key, and the AEAD refuses it.
     expect(sealedPqKid(reLabelled)).toBe(victim.kid);
     expect(() => openPqWith(victim, reLabelled)).toThrow(/did not open/);
   });
+});
 
-  it('publishes a half the server would accept: raw bytes and the pq1 kid', () => {
-    const pair = generatePqKeyPairPq('ml-kem-768');
-    const published = publicPqKey(pair);
-    expect(published).toEqual({
-      alg: 'ml-kem-768',
-      x: pair.publicKey,
-      kid: serverKidOf(pair.publicKey),
-    });
-    // No JWK fields: a PQ half is not a JWKS entry.
-    expect(published).not.toHaveProperty('kty');
-    expect(published).not.toHaveProperty('crv');
+describe('importing server material', () => {
+  it('refuses a private blob of the wrong length instead of building a dead key', () => {
+    const native = nativeKeygen('ml-dsa-65');
+    // A truncated seed: noble would throw a TypeError; we say what was expected.
+    expect(() => pqKeyPairFromSeed('ml-dsa-65', native.seed.slice(0, 8) as string)).toThrow(
+      /needs a 32-byte private value/,
+    );
+    // Cross-family: an ml-dsa-44 seed (32 bytes) is not a 64-byte ML-KEM seed.
+    const dsa = nativeKeygen('ml-dsa-44');
+    expect(() => pqKeyPairFromSeed('ml-kem-768', dsa.seed)).toThrow(
+      /needs a 64-byte private value, got 32/,
+    );
+    // An SLH-DSA expanded private blob of the wrong length is refused too.
+    const slh = nativeKeygen('slh-dsa-sha2-128f');
+    expect(() => pqKeyPairFromSeed('slh-dsa-sha2-128f', slh.seed.slice(0, 20) as string)).toThrow(
+      /needs a 64-byte private value, got \d+/,
+    );
   });
 
-  it('rejects a mismatched seed instead of trusting a supplied public key', () => {
+  it('cannot detect a same-length seed from another family, and does not pretend to', () => {
+    // ML-KEM takes a 64-byte *seed*, i.e. arbitrary bytes, and SLH-128's expanded private key is
+    // also 64 bytes. Length is the only structural check available, so a caller that passes one
+    // family's material as another's gets a valid, unrelated key rather than an error. This is a
+    // recorded limitation, not a behaviour to rely on: keep key material labelled by algorithm.
+    const slh = nativeKeygen('slh-dsa-sha2-128f');
+    const mixed = pqKeyPairFromSeed('ml-kem-512', slh.seed);
+    // It is a working ML-KEM pair; it is simply not the SLH-DSA key.
+    expect(mixed.alg).toBe('ml-kem-512');
+    expect(mixed.publicKey).not.toBe(slh.publicKey);
+    expect(mixed.publicKey).toBe(nativeDerive('ml-kem-512', slh.seed));
+  });
+
+  it('derives the public half from the private material, never from a caller', () => {
     const native = nativeKeygen('ml-kem-768');
     const browser = pqKeyPairFromSeed('ml-kem-768', native.seed);
-    // The pair is rebuilt from the private material, so the public half is always the derived one.
-    expect(browser.publicKey).toBe(derivePqPublicKey('ml-kem-768', native.seed));
-    // A different seed yields a different pair and a different kid.
-    const otherSeed = nativeKeygen('ml-kem-768').seed;
-    expect(pqKeyPairFromSeed('ml-kem-768', otherSeed).publicKey).not.toBe(browser.publicKey);
+    expect(browser.publicKey).toBe(nativeDerive('ml-kem-768', native.seed));
+    // A different seed is a different pair and a different kid.
+    const other = nativeKeygen('ml-kem-768').seed;
+    expect(pqKeyPairFromSeed('ml-kem-768', other).publicKey).not.toBe(browser.publicKey);
+    expect(pqKeyPairFromSeed('ml-kem-768', other).kid).not.toBe(browser.kid);
+  });
+
+  it('accepts a prefixed kid on input and normalises it to the local form', () => {
+    const native = nativeKeygen('ml-kem-768');
+    const fromSeed = pqKeyPairFromSeed('ml-kem-768', native.seed, {
+      kid: serverKidOf(native.publicKey),
+    });
+    // The server's prefixed form is accepted, and the pair carries the unprefixed kid the
+    // agora:pk2 header needs: SHA-256 of the raw bytes, without the `pq1:` prefix.
+    expect(fromSeed.kid).toBe(serverKid(native.publicKey).slice('pq1:'.length));
+    expect(fromSeed.kid).not.toContain(':');
+    expect(openPqWith(fromSeed, sealPqTo(fromSeed, 'round trip'))).toBe('round trip');
   });
 });

@@ -22,7 +22,6 @@ export {
   storedPublicKey,
 } from './identity.js';
 export {
-  assertSigningAlg,
   type BrowserPqKeyPair,
   decapsulate as decapsulatePq,
   encapsulate as encapsulatePq,
