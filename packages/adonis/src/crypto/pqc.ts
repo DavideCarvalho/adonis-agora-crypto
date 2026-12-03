@@ -155,7 +155,11 @@ export function verifyPq(
   }
 }
 
-/** The threadpool variant of {@link verifyPq}; same contract, only the signature is `false`. */
+/**
+ * The threadpool variant of {@link verifyPq}: same contract, so only a rejected signature is
+ * `false`. An error raised inside the operation rejects, and the caller maps it — collapsing it
+ * into `false` would make a broken key indistinguishable from a bad signature.
+ */
 export function verifyPqAsync(
   type: PqSigningKeyType,
   publicKey: string,
@@ -164,8 +168,11 @@ export function verifyPqAsync(
 ): Promise<boolean> {
   const key = publicOf(type, publicKey);
   const sig = raw(signature);
-  return new Promise((resolve) => {
-    nodeVerify(null, message, key, sig, (error, valid) => resolve(error ? false : valid));
+  return new Promise((resolve, reject) => {
+    nodeVerify(null, message, key, sig, (error, valid) => {
+      if (error) reject(error);
+      else resolve(valid);
+    });
   });
 }
 

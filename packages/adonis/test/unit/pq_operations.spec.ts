@@ -51,9 +51,15 @@ describe('post-quantum service operations', () => {
     await service.createKey(principal, { name: 'orders', type: 'ml-kem-768' });
     await service.createKey(principal, { name: 'invoices', type: 'ml-kem-768' });
     const first = await service.encapsulate(principal, { key: 'orders' });
-    // ML-KEM decapsulation rejects implicitly: a foreign ciphertext does not error, it yields an
-    // unrelated secret. That is the security property, so assert it directly instead of expecting
-    // a throw. Hiding provenance needs the AEAD-bound `kw1` format, not the raw `kct1`.
+
+    // The envelope names its key, and that name is checked: an unrenamed foreign envelope is
+    // refused outright. This is the assertion that exercises the check.
+    await expect(
+      service.decapsulate(principal, { key: 'invoices', ciphertext: first.ciphertext }),
+    ).rejects.toMatchObject({ code: 'invalid' });
+
+    // If the attacker also rewrites the name segment the check passes, but the bytes still belong to
+    // another key, so ML-KEM implicit rejection yields an unrelated secret, never the original.
     const renamed = await service.decapsulate(principal, {
       key: 'invoices',
       ciphertext: first.ciphertext.replace('orders:', 'invoices:'),
@@ -243,6 +249,78 @@ describe('post-quantum service operations', () => {
       .catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(CryptoError);
     expect(['invalid', 'unreadable']).toContain((error as CryptoError).code);
+  });
+});
+
+describe('envelope provenance and limits', () => {
+  it('refuses a sig2 whose version does not exist', async () => {
+    const { service, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'webhook', type: 'ml-dsa-65' });
+    const signed = await service.sign(principal, { key: 'webhook', message: 'body' });
+    for (const version of ['7', '0', '99999999999']) {
+      const tampered = signed.signature.replace('webhook:1:', `webhook:${version}:`);
+      await expect(
+        service.verify(principal, { key: 'webhook', message: 'body', signature: tampered }),
+      ).rejects.toMatchObject({ code: 'invalid' });
+    }
+  });
+
+  it('does not bind a kct1 ciphertext to its version', async () => {
+    const { service, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'orders', type: 'ml-kem-768' });
+    const first = await service.encapsulate(principal, { key: 'orders' });
+    await service.rotateKey(principal, 'orders');
+    // Relabelling v1 -> v2 decapsulates under v2's seed and yields a different secret rather than an
+    // error. `kct1` carries no provenance; use the AAD-bound `kw1` when that matters.
+    const relabelled = await service.decapsulate(principal, {
+      key: 'orders',
+      ciphertext: first.ciphertext.replace('orders:1:', 'orders:2:'),
+    });
+    expect(relabelled.version).toBe(2);
+    expect(relabelled.sharedSecret).not.toBe(first.sharedSecret);
+  });
+
+  it('caps a signature batch well below the generic limit', async () => {
+    const { service, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'webhook', type: 'ed25519' });
+    const items = Array.from({ length: 11 }, () => ({ key: 'webhook', message: 'body' }));
+    await expect(service.signBatch(principal, items)).rejects.toMatchObject({ code: 'too_large' });
+    expect((await service.signBatch(principal, items.slice(0, 10))).results).toHaveLength(10);
+  });
+
+  it('audits a denied decapsulate as well as a denied encapsulate', async () => {
+    const { service, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'orders', type: 'ml-kem-768' });
+    const wrapped = await service.encapsulate(principal, { key: 'orders' });
+    const denied = { ...principal, capabilities: [CRYPTO_SCOPES.keysRead] };
+    await expect(
+      service.decapsulate(denied, { key: 'orders', ciphertext: wrapped.ciphertext }),
+    ).rejects.toMatchObject({ code: 'forbidden' });
+    const page = await service.audit(principal, { page: 1, size: 50 });
+    expect(
+      page.data.some((row) => row.operation === 'decapsulate' && row.result === 'denied'),
+    ).toBe(true);
+  });
+});
+
+describe('rewrap migration guard', () => {
+  it('refuses toKey loudly instead of returning ok for a migration it did not do', async () => {
+    const { service, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'a', type: 'aes256-gcm' });
+    await service.createKey(principal, { name: 'b', type: 'aes256-gcm' });
+    const wrapped = await service.encrypt(principal, { key: 'a', plaintext: 'secret' });
+    // Until Task 6 lands, asking to migrate must not answer `ok` with a ciphertext still bound to `a`.
+    await expect(
+      service.rewrap(principal, { key: 'a', ciphertext: wrapped.ciphertext, toKey: 'b' }),
+    ).rejects.toMatchObject({ code: 'unsupported' });
+    // And a destination that does not exist is not silently accepted either.
+    await expect(
+      service.rewrap(principal, { key: 'a', ciphertext: wrapped.ciphertext, toKey: 'ghost' }),
+    ).rejects.toMatchObject({ code: 'unsupported' });
+    // Plain same-key rewrap still works.
+    expect(
+      await service.rewrap(principal, { key: 'a', ciphertext: wrapped.ciphertext }),
+    ).toMatchObject({ key: 'a', version: 1 });
   });
 });
 

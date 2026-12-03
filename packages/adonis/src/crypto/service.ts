@@ -155,6 +155,8 @@ const cursorOf = (row: CryptoAuditRecord) => encodeCursor([row.at, row.id]);
 const MAX_AAD = 512;
 const MAX_CONTEXT = 200;
 const MAX_PLAINTEXT = 64 * 1024;
+/** Signature batches are sequential and PQ signatures are seconds each, so cap them tighter. */
+const MAX_SIGN_BATCH = 10;
 
 function assertString(value: unknown, name: string): string {
   if (typeof value !== 'string')
@@ -1148,6 +1150,12 @@ export class CryptoService {
   }
 
   async rewrap(principal: CryptoPrincipal, input: RewrapInput): Promise<RewrapResult> {
+    this.#assertPartition(principal);
+    // Task 6 replaces this with real cross-key migration. Until then, refuse loudly: a caller that
+    // asks to migrate and gets `ok` back would keep using a ciphertext bound to the wrong key.
+    if (input?.toKey !== undefined) {
+      throw new CryptoError('unsupported', 'crypto: rewrap toKey is not supported yet');
+    }
     const name = assertString(input?.key, 'key');
     const context = assertContext(input.context);
     return this.#perform(
@@ -1291,14 +1299,11 @@ export class CryptoService {
         const version = await this.#versionFor(record, parsed.version, { ignorePolicy: true });
         // The public half is re-derived from the sealed seed; the column is not a trust anchor.
         const material = await this.#material(record, version);
-        if (!('seed' in material)) {
-          throw new CryptoError('unreadable', `crypto: "${name}" is not a ${record.type} key`);
-        }
-        if (!isPqSigningKeyType(record.type)) {
+        if (!('seed' in material) || !isPqSigningKeyType(material.kind)) {
           throw new CryptoError('unreadable', `crypto: "${name}" is not a ${record.type} key`);
         }
         const publicKey = material.publicKey;
-        const type = record.type;
+        const type = material.kind;
         // Key construction happens before the threadpool call, so a corrupt public half rejects and
         // never surfaces as `valid: false`, which must mean only "signature rejected".
         const valid = await pqCall('verification', () =>
@@ -1486,7 +1491,16 @@ export class CryptoService {
   }
 
   async signBatch(principal: CryptoPrincipal, items: unknown): Promise<BatchResult<SignResult>> {
-    return this.#runBatch(this.#batch<SignInput>(items), (item) => this.sign(principal, item));
+    const batch = this.#batch<SignInput>(items);
+    // `#runBatch` is sequential, and one SLH-DSA `s` signature takes 1.6-2.6 s. The generic cap of
+    // 100 would hold a request for minutes, so signature batches get a much tighter ceiling.
+    if (batch.length > MAX_SIGN_BATCH) {
+      throw new CryptoError(
+        'too_large',
+        `crypto: a signature batch holds at most ${MAX_SIGN_BATCH} items`,
+      );
+    }
+    return this.#runBatch(batch, (item) => this.sign(principal, item));
   }
 
   async verifyBatch(
