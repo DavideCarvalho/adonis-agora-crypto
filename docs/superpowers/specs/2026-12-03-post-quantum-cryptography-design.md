@@ -41,7 +41,9 @@
 
 - **Server (`packages/adonis`):** `node:crypto` native PQC. Node 24.22 (the repo's pinned version)
   supports `generateKeyPair('ml-kem-768'|...)`, `encapsulate`, `decapsulate`, `sign`, `verify` and
-  `export({ format: 'raw-seed' | 'raw-public' })` for all 18 variants (OpenSSL, constant-time).
+  `export({ format: 'raw-seed' | 'raw-public' })` for ML-KEM/ML-DSA and
+  `export({ format: 'raw-private' })` for SLH-DSA (OpenSSL, constant-time). Node 24.22 rejects
+  `raw-seed` for SLH-DSA, so the stored private material is its expanded `raw-private` key.
   `crypto.subtle` is not used on the server.
 - **Browser (`packages/react`):** `@noble/post-quantum` (pure TS, all 18 variants). Noble's README
   states it does not claim constant-time execution, which is why the server uses the native backend.
@@ -78,6 +80,7 @@ Node exposes experimental-warning PQC APIs; tests must not treat `ExperimentalWa
 
 ```ts
 { kind: 'ml-kem-768' | ...; seed: string; publicKey: string }  // base64url raw bytes
+// seed = raw-seed (ML-KEM/ML-DSA) or raw-private (SLH-DSA)
 ```
 
 `generateMaterial`, `sealMaterial`, `openMaterial` and `exportableMaterial` gain PQ branches.
