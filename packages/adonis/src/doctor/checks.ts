@@ -186,6 +186,7 @@ export const agoraDoctorChecks: AgoraDoctorCheck[] = [
                 version.version,
                 key.type,
                 version.sealed,
+                version.publicKey,
               );
             } catch {
               unreadable.push(`${partition}/${key.name}@v${version.version}`);

@@ -1,37 +1,59 @@
-import { randomBytes } from 'node:crypto';
-import { CryptoError, type CryptoKeyType, type PublicJwk } from '@adonis-agora/crypto-core';
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  CryptoError,
+  type CryptoKeyType,
+  isKemKeyType,
+  isPqSigningKeyType,
+  type PqKeyType,
+  type PublicJwk,
+  type StoredPublicKey,
+} from '@adonis-agora/crypto-core';
 import { generateKeyPair, type Keyring, type OkpJwk, open, seal } from '../crypto-kit/index.js';
 import { keyMaterialAad } from './keyring.js';
+import { generatePqKeyPair } from './pqc.js';
 
 /**
  * One version's key material, in memory only. `aes256-gcm` and `hmac-sha256` are 32 random bytes
- * (base64url); the asymmetric types are the kit's OKP JWKs (the pair lives together, and only the
- * private one is sealed).
+ * (base64url); `x25519` and `ed25519` are the kit's OKP JWKs (the pair lives together, and only
+ * the private one is sealed). Post-quantum types keep the private material in `seed` and the
+ * public half as raw base64url bytes: `raw-seed` (32/64 bytes) for ML-KEM and ML-DSA, an expanded
+ * `raw-private` key (64/96/128 bytes) for SLH-DSA, which has no seed format in Node 24.
  */
 export type KeyMaterial =
   | { kind: 'aes256-gcm'; key: string }
   | { kind: 'hmac-sha256'; key: string }
   | { kind: 'x25519'; privateKey: OkpJwk; publicKey: OkpJwk }
-  | { kind: 'ed25519'; privateKey: OkpJwk; publicKey: OkpJwk };
+  | { kind: 'ed25519'; privateKey: OkpJwk; publicKey: OkpJwk }
+  | { kind: PqKeyType; seed: string; publicKey: string };
 
 /** What the store keeps sealed: the material plus the public metadata. */
 export interface SealedMaterial {
   /** `agora:v1:…`: the kit's sealed value. */
   sealed: string;
   kid?: string;
-  publicKey?: PublicJwk;
+  publicKey?: StoredPublicKey;
 }
 
 export function generateMaterial(type: CryptoKeyType): KeyMaterial {
   if (type === 'aes256-gcm' || type === 'hmac-sha256') {
     return { kind: type, key: randomBytes(32).toString('base64url') };
   }
-  if (type !== 'x25519' && type !== 'ed25519') {
-    throw new CryptoError('unsupported', `crypto: ${type} key generation is not supported yet`);
+  if (isKemKeyType(type) || isPqSigningKeyType(type)) {
+    const pair = generatePqKeyPair(type);
+    return { kind: type, ...pair };
   }
   const pair = generateKeyPair(type);
   return { kind: type, privateKey: pair.privateKey, publicKey: pair.publicKey };
 }
+
+/** A PQ key id is the digest of the raw public key, so it never depends on the seed. */
+const pqKid = (publicKey: string): string =>
+  `pq1:${createHash('sha256').update(Buffer.from(publicKey, 'base64url')).digest('base64url')}`;
+
+/** Narrowing helper: a PQ material carries the seed plus the raw public half. */
+type PqMaterial = { kind: PqKeyType; seed: string; publicKey: string };
+const isPqMaterial = (material: KeyMaterial): material is PqMaterial =>
+  isKemKeyType(material.kind) || isPqSigningKeyType(material.kind);
 
 /** Seals the material with the server's keyring, bound to its app, key name and version. */
 export async function sealMaterial(
@@ -45,6 +67,14 @@ export async function sealMaterial(
   if (material.kind === 'aes256-gcm' || material.kind === 'hmac-sha256') {
     return { sealed: await seal(keyring, JSON.stringify({ key: material.key }), { aad }) };
   }
+  if (isPqMaterial(material)) {
+    const kid = pqKid(material.publicKey);
+    return {
+      sealed: await seal(keyring, JSON.stringify({ seed: material.seed }), { aad }),
+      kid,
+      publicKey: { kty: 'AKP', alg: material.kind, x: material.publicKey, kid },
+    };
+  }
   return {
     sealed: await seal(keyring, JSON.stringify(material.privateKey), { aad }),
     kid: material.publicKey.kid,
@@ -52,7 +82,11 @@ export async function sealMaterial(
   };
 }
 
-/** Opens one version's material. A wrong key, a moved row or tampering is `unreadable`. */
+/**
+ * Opens one version's material. A wrong key, a moved row or tampering is `unreadable`. PQ material
+ * also needs the public half recorded on the version: it cannot be recovered from the seed alone,
+ * and the stored copy is what every export and verification uses.
+ */
 export async function openMaterial(
   keyring: Keyring,
   partition: string,
@@ -60,10 +94,8 @@ export async function openMaterial(
   version: number,
   type: CryptoKeyType,
   sealed: string,
+  publicKey?: StoredPublicKey,
 ): Promise<KeyMaterial> {
-  if (type !== 'x25519' && type !== 'ed25519' && type !== 'aes256-gcm' && type !== 'hmac-sha256') {
-    throw new CryptoError('unsupported', `crypto: ${type} key material is not supported yet`);
-  }
   let text: string;
   try {
     text = await open(keyring, sealed, { aad: keyMaterialAad(partition, name, version) });
@@ -78,6 +110,14 @@ export async function openMaterial(
       const parsed = JSON.parse(text) as { key?: unknown };
       if (typeof parsed.key !== 'string' || parsed.key === '') throw new Error('no key');
       return { kind: type, key: parsed.key };
+    }
+    if (isKemKeyType(type) || isPqSigningKeyType(type)) {
+      const parsed = JSON.parse(text) as { seed?: unknown };
+      if (typeof parsed.seed !== 'string' || parsed.seed === '') throw new Error('no seed');
+      if (publicKey?.kty !== 'AKP' || publicKey.alg !== type) {
+        throw new Error('no public half on record');
+      }
+      return { kind: type, seed: parsed.seed, publicKey: publicKey.x };
     }
     const privateKey = JSON.parse(text) as OkpJwk;
     if (privateKey?.kty !== 'OKP' || typeof privateKey.d !== 'string') throw new Error('no d');
@@ -103,6 +143,9 @@ export function exportableMaterial(material: KeyMaterial): {
 } {
   if (material.kind === 'aes256-gcm' || material.kind === 'hmac-sha256') {
     return { material: material.key };
+  }
+  if (isPqMaterial(material)) {
+    return { material: material.seed, kid: pqKid(material.publicKey) };
   }
   return {
     material: { ...material.privateKey },

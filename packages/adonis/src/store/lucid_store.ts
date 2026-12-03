@@ -2,7 +2,7 @@ import type {
   CryptoAuditRecord,
   CryptoKeyType,
   OffsetPage,
-  PublicJwk,
+  StoredPublicKey,
 } from '@adonis-agora/crypto-core';
 import { dialectOf, jsonValue, parseJson, query, type SqlDatabase, toNumber } from '../sql.js';
 import {
@@ -102,7 +102,8 @@ function keyOf(row: KeyRow): CryptoKeyRecord {
 }
 
 function versionOf(row: VersionRow): CryptoKeyVersionRecord {
-  const publicKey = row.public_key === null ? undefined : parseJson<PublicJwk>(row.public_key);
+  const publicKey =
+    row.public_key === null ? undefined : parseJson<StoredPublicKey>(row.public_key);
   return {
     partition: row.app,
     name: row.name,

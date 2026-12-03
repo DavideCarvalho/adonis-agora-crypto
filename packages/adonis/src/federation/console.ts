@@ -423,8 +423,9 @@ export function commandKeyReader(store: CryptoStore, partition: string): () => P
       record && record.type === 'x25519' && record.deletedAt === undefined
         ? await store.version(partition, CONSOLE_COMMAND_KEY, record.latestVersion)
         : null;
+    // `StoredPublicKey` is a union: a PQ half has no `crv`, and the command key is always X25519.
     const publicKey = version?.publicKey;
-    if (publicKey?.crv !== 'X25519' || !publicKey.kid) {
+    if (publicKey?.kty !== 'OKP' || publicKey.crv !== 'X25519' || !publicKey.kid) {
       throw new Error(
         `crypto: the "${partition}" app has no ${CONSOLE_COMMAND_KEY} key yet (is it up, with consoleCommands.verifyTenant and "${partition}" in its partitions?)`,
       );

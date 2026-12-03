@@ -448,6 +448,7 @@ export class CryptoService {
       version.version,
       record.type,
       version.sealed,
+      version.publicKey,
     );
   }
 
@@ -1154,9 +1155,12 @@ export class CryptoService {
       const bytes = bytesOf(input.message, input.encoding);
       const signature = assertString(input.signature, 'signature');
       const versions = await this.store.versions(record.partition, record.name);
+      // Verification accepts every version's public key: rotation must not invalidate signatures
+      // made before it. PQ public halves are raw bytes with no JWK, so a PQ verify path is added
+      // with its own verbs; here only OKP keys can be fed to the kit.
       const keys = versions
         .map((version) => version.publicKey)
-        .filter((key): key is NonNullable<typeof key> => key !== undefined);
+        .filter((key): key is PublicJwk => key !== undefined && key.kty === 'OKP');
       // Verification accepts every version's public key: rotation must not invalidate signatures
       // made before it.
       return {
