@@ -26,6 +26,9 @@ export function generateMaterial(type: CryptoKeyType): KeyMaterial {
   if (type === 'aes256-gcm' || type === 'hmac-sha256') {
     return { kind: type, key: randomBytes(32).toString('base64url') };
   }
+  if (type !== 'x25519' && type !== 'ed25519') {
+    throw new CryptoError('unsupported', `crypto: ${type} key generation is not supported yet`);
+  }
   const pair = generateKeyPair(type);
   return { kind: type, privateKey: pair.privateKey, publicKey: pair.publicKey };
 }
@@ -58,6 +61,9 @@ export async function openMaterial(
   type: CryptoKeyType,
   sealed: string,
 ): Promise<KeyMaterial> {
+  if (type !== 'x25519' && type !== 'ed25519' && type !== 'aes256-gcm' && type !== 'hmac-sha256') {
+    throw new CryptoError('unsupported', `crypto: ${type} key material is not supported yet`);
+  }
   let text: string;
   try {
     text = await open(keyring, sealed, { aad: keyMaterialAad(partition, name, version) });

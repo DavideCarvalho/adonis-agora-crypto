@@ -28,6 +28,8 @@ import {
   isValidKeyName,
   type KeyPolicyInput,
   type OffsetPage,
+  type PqKeyType,
+  type PublicJwk,
   type PublicKeyResult,
   type RewrapInput,
   type RewrapResult,
@@ -35,6 +37,7 @@ import {
   type SignInput,
   type SignResult,
   sealScope,
+  type StoredPublicKey,
   type VerifyInput,
   type VerifyResult,
   type Whoami,
@@ -1199,10 +1202,7 @@ export class CryptoService {
     });
   }
 
-  async jwks(
-    principal: CryptoPrincipal,
-    name: string,
-  ): Promise<{ keys: PublicKeyResult['jwk'][] }> {
+  async jwks(principal: CryptoPrincipal, name: string): Promise<{ keys: PublicJwk[] }> {
     this.#assertPartition(principal);
     return this.#perform(principal, 'public-key', name, 'crypto:keys:read', async () => {
       const record = await this.#keyRecord(principal, name);
@@ -1216,8 +1216,8 @@ export class CryptoService {
       return {
         result: {
           keys: versions
-            .map((version) => version.publicKey)
-            .filter((key): key is NonNullable<typeof key> => key !== undefined)
+            .map((version) => version.publicKey as StoredPublicKey | undefined)
+            .filter((key): key is PublicJwk => key !== undefined && key.kty === 'OKP')
             .reverse(),
         },
       };
@@ -1225,16 +1225,24 @@ export class CryptoService {
   }
 
   #publicView(record: CryptoKeyRecord, version: CryptoKeyVersionRecord): PublicKeyResult {
-    const jwk = version.publicKey;
-    if (!jwk || !version.kid) {
+    const stored = version.publicKey as StoredPublicKey | undefined;
+    if (!stored || !version.kid) {
       throw new CryptoError('unreadable', `crypto: "${record.name}" has no public key on record`);
+    }
+    if (stored.kty === 'AKP') {
+      return {
+        key: record.name,
+        type: record.type as PqKeyType,
+        kid: version.kid,
+        publicKey: stored.x,
+      };
     }
     return {
       key: record.name,
       type: record.type as 'x25519' | 'ed25519',
       kid: version.kid,
-      jwk,
-      jwks: { keys: [jwk] },
+      jwk: stored,
+      jwks: { keys: [stored] },
     };
   }
 

@@ -1,5 +1,5 @@
 import type { CryptoClient } from './client.js';
-import type { PublicJwk } from './index.js';
+import { CryptoError, type PublicJwk } from './index.js';
 
 export interface CryptoServerSignerOptions {
   /** The crypto server client (URL, partition, token). */
@@ -53,8 +53,15 @@ export function cryptoServerSigner(options: CryptoServerSignerOptions): RemoteSi
       return valid;
     },
     async publicKey() {
-      const { jwk } = await options.client.publicKey(options.key);
-      return jwk;
+      const result = await options.client.publicKey(options.key);
+      // This signer only verifies with the kit's JWK format; PQ keys publish raw bytes instead.
+      if (!('jwk' in result)) {
+        throw new CryptoError(
+          'unsupported',
+          `crypto: "${options.key}" is ${result.type} and has no JWK public key`,
+        );
+      }
+      return result.jwk;
     },
   };
 }

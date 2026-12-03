@@ -238,7 +238,7 @@ export class CryptoKeysPublicKey extends CryptoCommand {
       { partition, capabilities: ['crypto:keys:read'], actor: 'cli' },
       this.name,
     );
-    process.stdout.write(`${JSON.stringify(result.jwk)}\n`);
+    process.stdout.write(`${JSON.stringify('jwk' in result ? result.jwk : result.publicKey)}\n`);
   }
 }
 
