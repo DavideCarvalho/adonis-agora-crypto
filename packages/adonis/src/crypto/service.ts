@@ -446,11 +446,13 @@ export class CryptoService {
       return publicJwkOf(material.privateKey);
     }
     if ('seed' in material) {
+      // Never emit a PQ half with an empty kid: it looks valid and would be served as a trust anchor.
+      if (!version.kid) return undefined;
       return {
         kty: 'AKP',
         alg: material.kind,
         x: material.publicKey,
-        kid: version.kid ?? '',
+        kid: version.kid,
       };
     }
     return undefined;

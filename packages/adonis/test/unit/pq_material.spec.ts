@@ -51,7 +51,9 @@ describe('post-quantum key material', () => {
     expect(exportableMaterial(material).kid).toBe(`pq1:${expected}`);
   });
 
-  it('derives the public half from the seed for every PQ type', () => {
+  // Synchronous keygen for all 18 types, several SLH-DSA `s` among them: give it room under the
+  // 24-worker parallel suite, otherwise CPU contention pushes it past the default 5 s timeout.
+  it('derives the public half from the seed for every PQ type', { timeout: 60_000 }, () => {
     for (const type of PQ_KEY_TYPES) {
       const material = generateMaterial(type);
       if (material.kind !== type) throw new Error('unreachable');
