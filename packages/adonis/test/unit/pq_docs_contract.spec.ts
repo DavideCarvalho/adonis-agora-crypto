@@ -154,4 +154,17 @@ describe('documented post-quantum contracts', () => {
       service.updateKeyPolicy(principal, 'single', { minDecryptionVersion: 2 }),
     ).rejects.toMatchObject({ code: 'invalid' });
   });
+
+  it('nothing enforces the runbook: a live write key can be deleted, and then rows fail', async () => {
+    // docs/post-quantum.mdx: "Nothing in the library enforces this - deleteKey will delete that key
+    // if you allow it, and every row still written under it then fails with `deleted`."
+    const { service, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'orders', type: 'aes256-gcm' });
+    const row = await service.encrypt(principal, { key: 'orders', plaintext: 'x' });
+    await service.updateKeyPolicy(principal, 'orders', { deletionAllowed: true });
+    expect((await service.deleteKey(principal, 'orders')).deleted).toBe(true);
+    await expect(
+      service.decrypt(principal, { key: 'orders', ciphertext: row.ciphertext }),
+    ).rejects.toMatchObject({ code: 'deleted' });
+  });
 });

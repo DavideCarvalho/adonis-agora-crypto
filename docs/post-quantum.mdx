@@ -157,7 +157,7 @@ Migration runbook:
 
    ```ts
    // The envelope itself says which key it belongs to.
-   const target = ciphertext.startsWith('agora:kw1:') ? 'orders-pk' : 'orders'
+   const target = ciphertext.startsWith('agora:kw1:') ? 'orders-pq' : 'orders'
    await crypto.decrypt({ key: target, ciphertext })
    ```
 
@@ -171,9 +171,12 @@ Migration runbook:
    take over writing new rows (see the warning above), so if your application still creates rows
    under the source key, it stays.
 
-A single-version AES key that is your live write key is therefore a permanent key: you can move
-existing rows onto the KEM key, but you cannot delete the AES key, because it is the only thing that
-can `encrypt`. Plan for the KEM key to be an archive, not a replacement.
+A single-version AES key that is your live write key is therefore a permanent part of your schema: you
+can move existing rows onto the KEM key, but you cannot retire the AES key, because it is the only
+thing that can `encrypt`. Plan for the KEM key to be an archive, not a replacement.
+
+Nothing in the library enforces this — `deleteKey` will delete that key if you allow it, and every row
+still written under it then fails with `deleted`. It is a rule for your migration, not a guard rail.
 
 ### Migrating envelope-encrypted payloads
 
@@ -185,8 +188,8 @@ That works for a KEM destination, and it is what lets the payload itself stay un
 const { plaintext: dataKey, wrapped } = await crypto.generateDataKey({ key: 'orders' })
 
 // Move the wrapped data key onto the KEM key; the payload never comes back to the server.
-const moved = await crypto.rewrap({ key: 'orders', toKey: 'orders-pk', ciphertext: wrapped })
-const { plaintext: recovered } = await crypto.decrypt({ key: 'orders-pk', ciphertext: moved.ciphertext })
+const moved = await crypto.rewrap({ key: 'orders', toKey: 'orders-pq', ciphertext: wrapped })
+const { plaintext: recovered } = await crypto.decrypt({ key: 'orders-pq', ciphertext: moved.ciphertext })
 // recovered === dataKey — unwrap it wherever the payload is decrypted.
 ```
 
