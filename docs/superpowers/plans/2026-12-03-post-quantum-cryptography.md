@@ -1915,7 +1915,9 @@ the destination, with `null` (not `''`) as the "no aad" signal, because `aeadPur
 **Task 7** — the KEM verbs reach every entry point. The transport's batch dispatch was broken
 before this (`{ items, batch: true }` was passed to the single operation), so encrypt/decrypt/
 sign/verify batches never worked over a transport; the RPC now dispatches them.
-**Task 8** — the browser surface. The plan's snippets were wrong in five places, corrected in code:
+**Task 8** — the browser surface. The plan's snippets were wrong in six places, corrected in code
+(the sixth is its interop test asserting that two ML-KEM encapsulations produce the same ciphertext;
+encapsulation is randomized, so the correct assertion is that each side decapsulates the other's):
 `decapsulate` returns base64url like `encapsulate`; `sign`/`verify` take `PqSigningKeyType` and
 `encapsulate`/`decapsulate` take `KemKeyType`; algorithm dispatch is a `Map` behind the core
 guards (an object lookup answers `Object` for `'constructor'`); `publicPqKey` returns core's

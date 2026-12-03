@@ -288,6 +288,93 @@ describe('the browser refuses what the server refuses', () => {
     expect(browserVerify('ml-dsa-44', pair.publicKey, message, signature)).toBe(true);
   });
 
+  it('applies the strict encoding at every entry point, not just one', () => {
+    // The suite must not pass with most decoders relaxed: each row feeds a non-canonical value to
+    // one entry point and expects a package error, not a silent accept.
+    const pair = generatePqKeyPairPq('ml-kem-768');
+    const signer = generatePqKeyPairPq('ml-dsa-44');
+    const sealed = sealPqTo(pair, 'secret');
+    const parts = sealed.split(':');
+    // Padding is never part of a canonical base64url value, so it is rejected by every entry point
+    // regardless of the trailing bits. (The finer non-canonical-bits case has its own test below.)
+    const flip = (value: string) => `${value}=`;
+
+    // Each row names the message it must produce: most entry points decode before doing anything,
+    // so they report the encoding; the iv/tag inside the AEAD are decoded in the decrypt block and
+    // surface as the envelope's "did not open", which is equally a refusal.
+    const attempts: Array<[string, () => unknown, RegExp]> = [
+      [
+        'verify publicKey',
+        () => browserVerify('ml-dsa-44', flip(signer.publicKey), message, 'AAAA'),
+        /base64url/,
+      ],
+      [
+        'verify signature',
+        () => browserVerify('ml-dsa-44', signer.publicKey, message, flip('AAAA')),
+        /base64url/,
+      ],
+      [
+        'encapsulate publicKey',
+        () => browserEncapsulate('ml-kem-768', flip(pair.publicKey)),
+        /base64url/,
+      ],
+      [
+        'decapsulate ciphertext',
+        () => browserDecapsulate('ml-kem-768', flip('AAAA'), pair.secretKey),
+        /base64url/,
+      ],
+      [
+        'decapsulate secretKey',
+        () => browserDecapsulate('ml-kem-768', 'AAAA', flip(pair.secretKey)),
+        /base64url/,
+      ],
+      [
+        'sign secretKey',
+        () => browserSign('ml-dsa-44', flip(signer.secretKey), message),
+        /base64url/,
+      ],
+      ['serverKidOf', () => serverKidOf(flip(pair.publicKey)), /base64url/],
+      [
+        'pqKeyPairFromSeed',
+        () => pqKeyPairFromSeed('ml-kem-768', flip(pair.secretKey)),
+        /base64url/,
+      ],
+      [
+        'openPqWith iv',
+        () =>
+          openPqWith(
+            pair,
+            [...parts.slice(0, 4), flip(parts[4] ?? 'AA'), ...parts.slice(5)].join(':'),
+          ),
+        /did not open/,
+      ],
+      [
+        'openPqWith tag',
+        () =>
+          openPqWith(
+            pair,
+            [...parts.slice(0, 5), flip(parts[5] ?? 'AA'), ...parts.slice(6)].join(':'),
+          ),
+        /base64url/,
+      ],
+    ];
+
+    for (const [label, attempt, expected] of attempts) {
+      expect(attempt, `${label} must refuse a non-canonical encoding`).toThrow(expected);
+    }
+    // A canonical value the library accepts still works, so the check is not rejecting everything.
+    const native = nativeKeygen('ml-kem-768');
+    expect(() => pqKeyPairFromSeed('ml-kem-768', native.seed)).not.toThrow();
+    expect(
+      browserVerify(
+        'ml-dsa-44',
+        signer.publicKey,
+        message,
+        browserSign('ml-dsa-44', signer.secretKey, message),
+      ),
+    ).toBe(true);
+  });
+
   it('rejects an untyped kid instead of throwing a raw TypeError', () => {
     const pair = generatePqKeyPairPq('ml-kem-768');
     const sealed = sealPqTo(pair, 'secret');

@@ -149,6 +149,9 @@ function kidOfRaw(publicKey: string): string {
 function strictBase64Url(value: unknown): Uint8Array {
   if (typeof value !== 'string') throw new Error('crypto: expected a base64url string');
   if (!/^[A-Za-z0-9_-]*$/.test(value)) throw new Error('crypto: base64url: invalid character');
+  // A length of 1 (mod 4) is not a base64 value at all; `atob` raises a DOMException for it, so it
+  // is refused here rather than leaking an error type that is not this package's.
+  if (value.length % 4 === 1) throw new Error('crypto: base64url: invalid length');
   const bytes = fromBase64Url(value);
   if (toBase64Url(bytes) !== value) throw new Error('crypto: base64url: non-canonical encoding');
   return bytes;
@@ -185,10 +188,17 @@ export function generatePqKeyPair(alg: PqKeyType): BrowserPqKeyPair {
  * the length is checked first, so a truncated blob is refused instead of producing a pair that
  * signs but can never verify.
  *
- * Length is the only structural check available, and it cannot catch every mix-up: an ML-KEM seed
- * is 64 arbitrary bytes and an SLH-128 expanded private key is also 64 bytes, so one family's
- * material passed as another's yields a valid *unrelated* key rather than an error. Keep key
- * material labelled by algorithm; never infer the algorithm from the bytes.
+ * Length is the only structural check available, and it cannot catch every mix-up, so the failure
+ * depends on direction. Keep key material labelled by algorithm; never infer the algorithm from the
+ * bytes.
+ *
+ * - **Material of a length the target rejects** (e.g. a 32-byte ML-DSA seed as an ML-KEM seed): the
+ *   length check refuses it.
+ * - **Another family's material of the same length** (an SLH-128 expanded key is 64 bytes, like an
+ *   ML-KEM seed): accepted, and it produces a *different, working* key — not the one the caller had.
+ * - **Arbitrary bytes as an SLH-DSA key**: an SLH-DSA secret key embeds its public half in its
+ *   trailing bytes, so unrelated bytes give a pair that **signs but can never verify**. This is the
+ *   one silent dead end; store the algorithm beside the material.
  */
 export function pqKeyPairFromSeed(alg: PqKeyType, seed: string): BrowserPqKeyPair {
   const privateBytes = strictBase64Url(seed);

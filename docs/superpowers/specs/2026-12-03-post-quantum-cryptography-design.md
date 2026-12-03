@@ -158,9 +158,10 @@ RewrapResult = { key: string; version: number; ciphertext: string }
 
 New PQ key pairs via noble (a local TS type with `alg` + raw public/private bytes — not a wire
 JWK; the kid is always SHA-256 of the public half, so it cannot disagree with the server's),
-`sealTo`/`openWith`
-with `agora:pk2:`, and `sign`/`verify` hooks; X25519 identities and `agora:pk1:` stay unchanged and
-byte-compatible. `packages/react/test/browser.spec.ts` gains native↔noble interop cases.
+`sealPqTo`/`openPqWith` with `agora:pk2:`, and `signPq`/`verifyPq` functions (no React hooks in
+this release). X25519 identities and `agora:pk1:` stay unchanged and byte-compatible. Native↔noble
+interop is covered in the new `packages/react/test/pqc.spec.ts`, across all 18 variants and both
+directions; `browser.spec.ts` is untouched.
 
 ## Files to change
 
