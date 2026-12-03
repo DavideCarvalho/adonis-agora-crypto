@@ -1,4 +1,5 @@
 import {
+  type AsymmetricKeyType,
   createPrivateKey,
   createPublicKey,
   generateKeyPairSync,
@@ -8,11 +9,20 @@ import {
   sign as nodeSign,
   verify as nodeVerify,
 } from 'node:crypto';
-import type { KemKeyType, PqSigningKeyType } from '@adonis-agora/crypto-core';
+import {
+  isKemKeyType,
+  KEM_KEY_TYPES,
+  type KemKeyType,
+  ML_DSA_KEY_TYPES,
+  PQ_SIGNING_KEY_TYPES,
+  type PqKeyType,
+  type PqSigningKeyType,
+  SLH_DSA_KEY_TYPES,
+} from '@adonis-agora/crypto-core';
 
 /**
- * Native post-quantum primitives. Only bytes cross this boundary: all values are base64url
- * except the message/signature buffers. Node's PQ typings lag the runtime names, hence the casts.
+ * Native post-quantum primitives. All encoded values are canonical base64url; only messages
+ * are raw bytes. Node's experimental PQ key types are used nowhere else in this package.
  */
 export interface PqKeyPair {
   /**
@@ -24,33 +34,66 @@ export interface PqKeyPair {
   publicKey: string;
 }
 
-type NodeGenerateType = Parameters<typeof generateKeyPairSync>[0];
+type MlDsaType = (typeof ML_DSA_KEY_TYPES)[number];
+type SlhDsaType = (typeof SLH_DSA_KEY_TYPES)[number];
+
 const b64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString('base64url');
-const raw = (value: string): Buffer => Buffer.from(value, 'base64url');
-const asNodeType = (type: string): NodeGenerateType => type as NodeGenerateType;
-const isSlhDsa = (type: string): boolean => type.startsWith('slh-dsa-');
-const privateFormat = (type: string): 'raw-seed' | 'raw-private' =>
+
+/**
+ * Strict base64url decode: the single byte-boundary enforcement point of this adapter.
+ * Rejects invalid alphabets and non-canonical encodings (e.g. stray trailing bits).
+ */
+function raw(value: string): Buffer {
+  if (!/^[A-Za-z0-9_-]*$/.test(value)) throw new TypeError('base64url: invalid character');
+  const bytes = Buffer.from(value, 'base64url');
+  if (b64(bytes) !== value) throw new TypeError('base64url: non-canonical encoding');
+  return bytes;
+}
+
+const PQ_KEY_TYPES: ReadonlySet<string> = new Set([...KEM_KEY_TYPES, ...PQ_SIGNING_KEY_TYPES]);
+
+/** The core unions are part of Node's `AsymmetricKeyType`; validate at runtime before use. */
+function nodeType(type: PqKeyType): AsymmetricKeyType {
+  if (!PQ_KEY_TYPES.has(type))
+    throw new TypeError(`unsupported post-quantum key type: ${String(type)}`);
+  return type;
+}
+
+const isMlDsa = (type: PqKeyType): type is MlDsaType =>
+  (ML_DSA_KEY_TYPES as readonly string[]).includes(type);
+const isSlhDsa = (type: PqKeyType): type is SlhDsaType =>
+  (SLH_DSA_KEY_TYPES as readonly string[]).includes(type);
+
+const privateFormat = (type: PqKeyType): 'raw-seed' | 'raw-private' =>
   isSlhDsa(type) ? 'raw-private' : 'raw-seed';
 
-export function generatePqKeyPair(type: KemKeyType | PqSigningKeyType): PqKeyPair {
-  const pair = generateKeyPairSync(asNodeType(type));
+/** Dispatch per algorithm family: Node's overloads accept one family at a time. */
+function generate(type: PqKeyType) {
+  if (isKemKeyType(type)) return generateKeyPairSync(type);
+  if (isMlDsa(type)) return generateKeyPairSync(type);
+  if (isSlhDsa(type)) return generateKeyPairSync(type);
+  throw new TypeError(`unsupported post-quantum key type: ${String(type)}`);
+}
+
+export function generatePqKeyPair(type: PqKeyType): PqKeyPair {
+  const pair = generate(type);
   return {
     seed: b64(pair.privateKey.export({ format: privateFormat(type) })),
     publicKey: b64(pair.publicKey.export({ format: 'raw-public' })),
   };
 }
 
-const privateOf = (type: string, seed: string) =>
+const privateOf = (type: PqKeyType, seed: string) =>
   createPrivateKey({
     key: raw(seed),
     format: privateFormat(type),
-    asymmetricKeyType: asNodeType(type),
+    asymmetricKeyType: nodeType(type),
   });
-const publicOf = (type: string, publicKey: string) =>
+const publicOf = (type: PqKeyType, publicKey: string) =>
   createPublicKey({
     key: raw(publicKey),
     format: 'raw-public',
-    asymmetricKeyType: asNodeType(type),
+    asymmetricKeyType: nodeType(type),
   });
 
 export function encapsulatePq(type: KemKeyType, publicKey: string) {
@@ -72,8 +115,11 @@ export function verifyPq(
   message: Uint8Array,
   signature: string,
 ): boolean {
+  // Key/config errors are caller errors and must throw; only a rejected signature is `false`.
+  const key = publicOf(type, publicKey);
+  const sig = raw(signature);
   try {
-    return nodeVerify(null, message, publicOf(type, publicKey), raw(signature));
+    return nodeVerify(null, message, key, sig);
   } catch {
     return false;
   }
