@@ -1128,6 +1128,13 @@ export class CryptoService {
     return this.#perform(principal, 'sign', name, cryptoScope('sign', name), async () => {
       const record = await this.#keyRecord(principal, name);
       this.#assertType(record, SIGNING_KEY_TYPES, 'sign');
+      if (isPqSigningKeyType(record.type)) {
+        // PQ signing lands with the PQ verbs; an unwired verb is not a keyring problem.
+        throw new CryptoError(
+          'unsupported',
+          `crypto: signing with ${record.type} is not wired yet`,
+        );
+      }
       const bytes = bytesOf(input.message, input.encoding);
       const chosen = await this.#versionFor(record, undefined);
       const material = await this.#material(record, chosen);
@@ -1213,7 +1220,7 @@ export class CryptoService {
       if (!chosen.publicKey) {
         throw new CryptoError('unreadable', `crypto: "${name}" has no public key on record`);
       }
-      return { result: this.#publicView(record, chosen) };
+      return { result: await this.#publicView(record, chosen) };
     });
   }
 
@@ -1239,17 +1246,30 @@ export class CryptoService {
     });
   }
 
-  #publicView(record: CryptoKeyRecord, version: CryptoKeyVersionRecord): PublicKeyResult {
-    const stored = version.publicKey as StoredPublicKey | undefined;
+  /**
+   * The public half as served to clients. On PQ keys the stored `public_key` column is not trusted:
+   * it sits outside the keyring AAD, and this is the one place where it would become an external
+   * trust anchor. The half is re-derived from the sealed seed instead, so a tampered column cannot
+   * make a client encapsulate to somebody else's key.
+   */
+  async #publicView(
+    record: CryptoKeyRecord,
+    version: CryptoKeyVersionRecord,
+  ): Promise<PublicKeyResult> {
+    const stored = version.publicKey;
     if (!stored || !version.kid) {
       throw new CryptoError('unreadable', `crypto: "${record.name}" has no public key on record`);
     }
     if (stored.kty === 'AKP') {
+      const material = await this.#material(record, version);
+      if (!('seed' in material)) {
+        throw new CryptoError('unreadable', `crypto: "${record.name}" is not a ${record.type} key`);
+      }
       return {
         key: record.name,
-        type: stored.alg,
+        type: material.kind,
         kid: version.kid,
-        publicKey: stored.x,
+        publicKey: material.publicKey,
       };
     }
     return {
