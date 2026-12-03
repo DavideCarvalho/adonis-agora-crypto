@@ -156,7 +156,8 @@ RewrapResult = { key: string; version: number; ciphertext: string }
 
 ### Browser (`@adonis-agora/crypto-react`)
 
-New PQ key pairs via noble (a local TS type with `alg` + raw public/seed bytes — not a wire JWK),
+New PQ key pairs via noble (a local TS type with `alg` + raw public/private bytes — not a wire
+JWK; the kid is always SHA-256 of the public half, so it cannot disagree with the server's),
 `sealTo`/`openWith`
 with `agora:pk2:`, and `sign`/`verify` hooks; X25519 identities and `agora:pk1:` stay unchanged and
 byte-compatible. `packages/react/test/browser.spec.ts` gains native↔noble interop cases.

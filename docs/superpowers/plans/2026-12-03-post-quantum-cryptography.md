@@ -1908,6 +1908,23 @@ derived half. Doctor separates `unsupported` (bad `type` row) from `unreadable` 
 signing is the expensive op (SLH-DSA `s` ≈1.6–2.6 s). `pqCall` normalizes adapter errors.
 Classical `verify` derives OKP halves from sealed material instead of the column.
 
+**Task 6** — `rewrap({ toKey })` really migrates. `aad` is the *source* binding; `toAad` rebinds
+the destination, with `null` (not `''`) as the "no aad" signal, because `aeadPurpose` distinguishes
+`null` from `""`. The audit row keeps `key` as the source and moves the destination's version to
+`metadata.toVersion`, since the source has no such version.
+**Task 7** — the KEM verbs reach every entry point. The transport's batch dispatch was broken
+before this (`{ items, batch: true }` was passed to the single operation), so encrypt/decrypt/
+sign/verify batches never worked over a transport; the RPC now dispatches them.
+**Task 8** — the browser surface. The plan's snippets were wrong in five places, corrected in code:
+`decapsulate` returns base64url like `encapsulate`; `sign`/`verify` take `PqSigningKeyType` and
+`encapsulate`/`decapsulate` take `KemKeyType`; algorithm dispatch is a `Map` behind the core
+guards (an object lookup answers `Object` for `'constructor'`); `publicPqKey` returns core's
+`PqPublicKey` (`kty: 'AKP'`) so the server's `openMaterial` accepts it; and the kid is always
+derived from the public half, with no override, because `sealPqTo` cross-checks it.
+The browser validates canonical base64url itself (the shared `fromBase64Url` in `browser.ts` is
+lenient for the frozen `pk1` path). A same-length seed from another family cannot be detected:
+ML-KEM seeds and SLH-128 expanded keys are both 64 bytes — keep material labelled by algorithm.
+
 ### Corrections to earlier text in this plan
 - The Task 5 test expecting `invalid` when a `kct1` envelope is renamed to another key was wrong:
   ML-KEM implicit rejection yields a *different secret*, not an error. Assert inequality.

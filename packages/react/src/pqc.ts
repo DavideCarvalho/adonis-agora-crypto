@@ -127,7 +127,7 @@ export interface BrowserPqKeyPair {
 
 /** The `kid` the crypto server publishes for a PQ public key: `pq1:` + SHA-256 of the raw bytes. */
 export function serverKidOf(publicKey: string): string {
-  return `${SERVER_KID_PREFIX}${toBase64Url(sha256(fromBase64Url(publicKey)))}`;
+  return `${SERVER_KID_PREFIX}${toBase64Url(sha256(strictBase64Url(publicKey)))}`;
 }
 
 /** Strips the server's `pq1:` prefix, so either form of a kid is accepted as input. */
@@ -137,7 +137,29 @@ function localKid(kid: string): string {
 
 /** The kid a raw public key hashes to, unprefixed: the form the `agora:pk2` header carries. */
 function kidOfRaw(publicKey: string): string {
-  return toBase64Url(sha256(fromBase64Url(publicKey)));
+  return toBase64Url(sha256(strictBase64Url(publicKey)));
+}
+
+/**
+ * Strict base64url, matching the server's `raw()`: only the url-safe alphabet, and only a canonical
+ * encoding. `fromBase64Url` in `./browser.ts` is deliberately lenient (it serves the older `pk1`
+ * path, whose behaviour is frozen), so a PQ value is validated here instead: a key or signature the
+ * server would refuse must not be quietly accepted in the browser.
+ */
+function strictBase64Url(value: unknown): Uint8Array {
+  if (typeof value !== 'string') throw new Error('crypto: expected a base64url string');
+  if (!/^[A-Za-z0-9_-]*$/.test(value)) throw new Error('crypto: base64url: invalid character');
+  const bytes = fromBase64Url(value);
+  if (toBase64Url(bytes) !== value) throw new Error('crypto: base64url: non-canonical encoding');
+  return bytes;
+}
+
+/** `kid` arrives from apps and storage, so it is validated before `.startsWith` is called on it. */
+function kidOf(kid: unknown): string {
+  if (typeof kid !== 'string') throw new Error('crypto: the kid must be a string');
+  const local = localKid(kid);
+  if (!KID.test(local)) throw new Error('crypto: kid must match [A-Za-z0-9._-]{1,128}');
+  return local;
 }
 
 /**
@@ -147,15 +169,12 @@ function kidOfRaw(publicKey: string): string {
  * same keys as the server's `raw-seed`. SLH-DSA has no seed expansion on either side, so a server
  * blob must be imported with {@link pqKeyPairFromSeed} rather than regenerated.
  */
-export function generatePqKeyPair(
-  alg: PqKeyType,
-  options: { kid?: string } = {},
-): BrowserPqKeyPair {
+export function generatePqKeyPair(alg: PqKeyType): BrowserPqKeyPair {
   const keys = isKemKeyType(alg) ? kemEntry(alg).kem.keygen() : signerEntry(alg).signer.keygen();
   const publicKey = toBase64Url(keys.publicKey);
-  const kid = localKid(options.kid ?? kidOfRaw(publicKey));
-  if (!KID.test(kid)) throw new Error('crypto: kid must match [A-Za-z0-9._-]{1,128}');
-  return { alg, kid, publicKey, secretKey: toBase64Url(keys.secretKey) };
+  // The kid is always the hash of the public half: a custom one would disagree with `publicPqKey`
+  // and with the server's published kid, and sealing cross-checks the two.
+  return { alg, kid: kidOfRaw(publicKey), publicKey, secretKey: toBase64Url(keys.secretKey) };
 }
 
 /**
@@ -163,15 +182,16 @@ export function generatePqKeyPair(
  * (`raw-seed` for ML-KEM/ML-DSA, expanded `raw-private` for SLH-DSA).
  *
  * The public half is always derived from the private material, never supplied by the caller, and
- * the length is checked first: a wrong-family or truncated blob is refused loudly instead of
- * producing a pair that signs but can never verify.
+ * the length is checked first, so a truncated blob is refused instead of producing a pair that
+ * signs but can never verify.
+ *
+ * Length is the only structural check available, and it cannot catch every mix-up: an ML-KEM seed
+ * is 64 arbitrary bytes and an SLH-128 expanded private key is also 64 bytes, so one family's
+ * material passed as another's yields a valid *unrelated* key rather than an error. Keep key
+ * material labelled by algorithm; never infer the algorithm from the bytes.
  */
-export function pqKeyPairFromSeed(
-  alg: PqKeyType,
-  seed: string,
-  options: { kid?: string } = {},
-): BrowserPqKeyPair {
-  const privateBytes = fromBase64Url(seed);
+export function pqKeyPairFromSeed(alg: PqKeyType, seed: string): BrowserPqKeyPair {
+  const privateBytes = strictBase64Url(seed);
   const algorithm = isKemKeyType(alg) ? kemEntry(alg).kem : signerEntry(alg).signer;
 
   const expected = privateLength(alg, algorithm);
@@ -188,9 +208,7 @@ export function pqKeyPairFromSeed(
       : privateBytes;
 
   const publicKey = toBase64Url(algorithm.getPublicKey(secretKey));
-  const kid = localKid(options.kid ?? kidOfRaw(publicKey));
-  if (!KID.test(kid)) throw new Error('crypto: kid must match [A-Za-z0-9._-]{1,128}');
-  return { alg, kid, publicKey, secretKey: toBase64Url(secretKey) };
+  return { alg, kid: kidOfRaw(publicKey), publicKey, secretKey: toBase64Url(secretKey) };
 }
 
 /**
@@ -207,7 +225,7 @@ export function encapsulate(
   publicKey: string,
 ): { ciphertext: string; sharedSecret: string } {
   const { kem } = kemEntry(alg);
-  const { cipherText, sharedSecret } = kem.encapsulate(fromBase64Url(publicKey));
+  const { cipherText, sharedSecret } = kem.encapsulate(strictBase64Url(publicKey));
   return { ciphertext: toBase64Url(cipherText), sharedSecret: toBase64Url(sharedSecret) };
 }
 
@@ -218,7 +236,7 @@ export function encapsulate(
  */
 export function decapsulate(alg: KemKeyType, ciphertext: string, secretKey: string): string {
   const { kem } = kemEntry(alg);
-  return toBase64Url(kem.decapsulate(fromBase64Url(ciphertext), fromBase64Url(secretKey)));
+  return toBase64Url(kem.decapsulate(strictBase64Url(ciphertext), strictBase64Url(secretKey)));
 }
 
 /**
@@ -226,7 +244,7 @@ export function decapsulate(alg: KemKeyType, ciphertext: string, secretKey: stri
  * message twice yields different bytes; both verify against the same public key.
  */
 export function sign(alg: PqSigningKeyType, secretKey: string, message: Uint8Array): string {
-  return toBase64Url(signerEntry(alg).signer.sign(message, fromBase64Url(secretKey)));
+  return toBase64Url(signerEntry(alg).signer.sign(message, strictBase64Url(secretKey)));
 }
 
 /**
@@ -241,12 +259,12 @@ export function verify(
   signature: string,
 ): boolean {
   const { signer } = signerEntry(alg);
-  const publicBytes = fromBase64Url(publicKey);
+  const publicBytes = strictBase64Url(publicKey);
   const expected = signer.lengths.publicKey ?? 0;
   if (publicBytes.length !== expected) {
     throw new Error(`crypto: ${alg} public key must be ${expected} bytes`);
   }
-  const signatureBytes = fromBase64Url(signature);
+  const signatureBytes = strictBase64Url(signature);
   // Only the signature check itself may answer `false`; noble throws on malformed encodings.
   try {
     return signer.verify(signatureBytes, message, publicBytes);
@@ -283,6 +301,11 @@ export interface PqSealRecipient {
 
 /** The raw public bytes of a recipient, from either the published or the local shape. */
 function rawHalfOf(recipient: PqSealRecipient): string {
+  // Both forms are accepted, but carrying both is ambiguous: silently preferring one would seal to
+  // a key the caller may not have meant.
+  if (recipient.publicKey !== undefined && recipient.x !== undefined) {
+    throw new Error('crypto: pass the recipient half as `publicKey` or `x`, not both');
+  }
   const raw = recipient.publicKey ?? recipient.x;
   if (typeof raw !== 'string' || raw === '') {
     throw new Error('crypto: sealPqTo() needs the raw public key of the recipient');
@@ -307,17 +330,17 @@ export function sealPqTo(
 ): string {
   const { alg, kem } = kemEntry(recipient.alg);
   const rawPublicKey = rawHalfOf(recipient);
-  const kid = localKid(recipient.kid);
-  if (!KID.test(kid)) throw new Error('crypto: sealPqTo() needs a kid of [A-Za-z0-9._-]{1,128}');
-  if (kid !== kidOfRaw(rawPublicKey)) {
-    throw new Error('crypto: the kid does not match the public key');
+  const kid = kidOf(recipient.kid);
+  const expected = kidOfRaw(rawPublicKey);
+  if (kid !== expected) {
+    throw new Error(`crypto: the kid does not match the public key (expected "${expected}")`);
   }
 
   const { ciphertext, sharedSecret } = encapsulate(alg, rawPublicKey);
-  if (fromBase64Url(ciphertext).length !== (kem.lengths.cipherText ?? 0)) {
+  if (strictBase64Url(ciphertext).length !== (kem.lengths.cipherText ?? 0)) {
     throw new Error('crypto: the encapsulation produced an unexpected ciphertext length');
   }
-  const key = contentKey(fromBase64Url(sharedSecret), kid, ciphertext);
+  const key = contentKey(strictBase64Url(sharedSecret), kid, ciphertext);
   const iv = random(12);
   const sealed = gcm(key, iv, aadOf(kid, options.aad)).encrypt(encoder.encode(value));
   const tag = sealed.slice(sealed.length - 16);
@@ -354,23 +377,23 @@ export function openPqWith(
     throw new Error('crypto: malformed agora:pk2 value');
   }
   const { alg, kem } = kemEntry(privateKey.alg);
-  if (fromBase64Url(kemCt).length !== (kem.lengths.cipherText ?? 0)) {
+  if (strictBase64Url(kemCt).length !== (kem.lengths.cipherText ?? 0)) {
     throw new Error('crypto: malformed agora:pk2 value (wrong KEM ciphertext length)');
   }
-  if (headerKid !== localKid(privateKey.kid)) {
+  if (headerKid !== kidOf(privateKey.kid)) {
     throw new Error('crypto: no PQ private key with that kid');
   }
 
-  const shared = fromBase64Url(decapsulate(alg, kemCt, privateKey.secretKey));
+  const shared = strictBase64Url(decapsulate(alg, kemCt, privateKey.secretKey));
   const key = contentKey(shared, headerKid, kemCt);
-  const tag = fromBase64Url(tagPart);
-  const body = bodyPart ? fromBase64Url(bodyPart) : new Uint8Array(0);
+  const tag = strictBase64Url(tagPart);
+  const body = bodyPart ? strictBase64Url(bodyPart) : new Uint8Array(0);
   const combined = new Uint8Array(body.length + tag.length);
   combined.set(body);
   combined.set(tag, body.length);
   try {
     return decoder.decode(
-      gcm(key, fromBase64Url(ivPart), aadOf(headerKid, options.aad)).decrypt(combined),
+      gcm(key, strictBase64Url(ivPart), aadOf(headerKid, options.aad)).decrypt(combined),
     );
   } catch {
     throw new Error('crypto: agora:pk2 value did not open (tampered, or the wrong aad)');

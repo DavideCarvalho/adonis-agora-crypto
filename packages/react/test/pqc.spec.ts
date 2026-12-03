@@ -248,15 +248,93 @@ describe('importing server material', () => {
     expect(pqKeyPairFromSeed('ml-kem-768', other).kid).not.toBe(browser.kid);
   });
 
-  it('accepts a prefixed kid on input and normalises it to the local form', () => {
+  it('always derives the kid from the public half, with no override', () => {
     const native = nativeKeygen('ml-kem-768');
-    const fromSeed = pqKeyPairFromSeed('ml-kem-768', native.seed, {
-      kid: serverKidOf(native.publicKey),
-    });
-    // The server's prefixed form is accepted, and the pair carries the unprefixed kid the
-    // agora:pk2 header needs: SHA-256 of the raw bytes, without the `pq1:` prefix.
+    const fromSeed = pqKeyPairFromSeed('ml-kem-768', native.seed);
+    // SHA-256 of the raw bytes, unprefixed: the form the agora:pk2 header needs.
     expect(fromSeed.kid).toBe(serverKid(native.publicKey).slice('pq1:'.length));
     expect(fromSeed.kid).not.toContain(':');
+    // The published form agrees with the local one, which is what makes publish -> seal work.
+    expect(publicPqKey(fromSeed).kid).toBe(serverKidOf(fromSeed.publicKey));
     expect(openPqWith(fromSeed, sealPqTo(fromSeed, 'round trip'))).toBe('round trip');
+  });
+});
+
+describe('the browser refuses what the server refuses', () => {
+  it('rejects a non-canonical or padded encoding, like the server does', () => {
+    const pair = generatePqKeyPairPq('ml-dsa-44');
+    const signature = browserSign('ml-dsa-44', pair.secretKey, message);
+    const bytes = Buffer.from(signature, 'base64url');
+
+    // Same decoded bytes, different string: trailing bits that the canonical encoding zeroes.
+    const lastCanonical = signature.at(-1) ?? '';
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const nonCanonical = `${signature.slice(0, -1)}${
+      alphabet[(alphabet.indexOf(lastCanonical) | 1) % 64]
+    }`;
+    // Only meaningful if the tampered form still decodes to the same bytes.
+    const variants = [nonCanonical, `${signature}==`, bytes.toString('base64')].filter(
+      (value) => value !== signature && Buffer.from(value, 'base64url').equals(bytes),
+    );
+    expect(variants.length).toBeGreaterThan(0);
+
+    for (const bad of variants) {
+      expect(() => nativeVerify('ml-dsa-44', pair.publicKey, message, bad)).toThrow();
+      expect(() => browserVerify('ml-dsa-44', pair.publicKey, message, bad)).toThrow(
+        /non-canonical|invalid character/,
+      );
+    }
+    // The canonical value still works, so the check is not rejecting everything.
+    expect(browserVerify('ml-dsa-44', pair.publicKey, message, signature)).toBe(true);
+  });
+
+  it('rejects an untyped kid instead of throwing a raw TypeError', () => {
+    const pair = generatePqKeyPairPq('ml-kem-768');
+    const sealed = sealPqTo(pair, 'secret');
+    // Reachable from a JSON round-trip that drops or coerces a field.
+    for (const kid of [undefined, null, 42, {}]) {
+      expect(() => sealPqTo({ ...pair, kid: kid as unknown as string }, 'x')).toThrow(
+        /kid must be a string/,
+      );
+      expect(() => openPqWith({ ...pair, kid: kid as unknown as string }, sealed)).toThrow(
+        /kid must be a string/,
+      );
+    }
+  });
+
+  it('refuses both recipient shapes at once rather than preferring one', () => {
+    const pair = generatePqKeyPairPq('ml-kem-768');
+    expect(() =>
+      sealPqTo({ alg: pair.alg, kid: pair.kid, publicKey: pair.publicKey, x: pair.publicKey }, 'x'),
+    ).toThrow(/not both/);
+  });
+
+  it('throws a package error for every hostile algorithm name', () => {
+    const pair = generatePqKeyPairPq('ml-kem-768');
+    const hostile = [
+      'constructor',
+      'toString',
+      '__proto__',
+      'hasOwnProperty',
+      'valueOf',
+      'prototype',
+      '',
+      'ML-KEM-768',
+      'ml-kem-768 ',
+    ];
+    for (const alg of hostile) {
+      const name = alg as unknown as PqSigningKeyType;
+      expect(() => browserSign(name, pair.secretKey, message)).toThrow(/not a signature algorithm/);
+      expect(() => browserVerify(name, pair.publicKey, message, 'AAAA')).toThrow(
+        /not a signature algorithm/,
+      );
+      expect(() => browserEncapsulate(name as unknown as KemKeyType, pair.publicKey)).toThrow(
+        /not a KEM algorithm/,
+      );
+      expect(() =>
+        browserDecapsulate(name as unknown as KemKeyType, 'AAAA', pair.secretKey),
+      ).toThrow(/not a KEM algorithm/);
+      expect(() => generatePqKeyPairPq(name as unknown as PqKeyType)).toThrow(/not a/);
+    }
   });
 });
