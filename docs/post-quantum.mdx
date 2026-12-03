@@ -45,7 +45,7 @@ const { sharedSecret: recovered } = await crypto.decapsulate({
 is `agora:kct1:<key>:<version>:<base64url>`, and its version selects the key version, so a rotated
 key still opens what the old version produced.
 
-:::warning[A raw KEM secret is not a key]
+:::warning A raw KEM secret is not a key
 
 Do not feed `sharedSecret` to AES directly. Derive a key with HKDF-SHA256 and bind the context:
 key name, version and algorithm. `rewrap` and `agora:kw1` payloads do exactly that; if you are
@@ -53,7 +53,7 @@ using the secret yourself, do the same.
 
 :::
 
-Two properties are easy to get wrong:
+Three properties are easy to get wrong:
 
 - **`agora:kct1` is not authenticated.** The ciphertext bytes carry no binding to a key or version,
   so anyone can send you one. ML-KEM has *implicit rejection*: a ciphertext made for another key
@@ -62,6 +62,11 @@ Two properties are easy to get wrong:
   the provenance matters.
 - **KEM keys do not `encrypt`.** `encrypt` refuses an ML-KEM key; the verb that wraps a payload
   under one is `rewrap({ toKey })`.
+- **`encapsulate` has no `version` input.** It always uses the latest version; to get a secret from
+  an older one, decapsulate an existing `agora:kct1` ciphertext (the envelope names its version).
+
+No database migration is needed to adopt any of this: the existing `type` column fits the longest
+PQ name (18 characters) and the `kid` column fits `pq1:` + a 43-character digest (47 characters).
 
 ## PQ signatures
 
@@ -79,8 +84,11 @@ an already expensive check.
 ML-DSA and SLH-DSA are **hedged**: signing the same message twice produces different bytes. Both
 verify against the same public key; do not deduplicate or compare signatures for equality.
 
-`verify` answers only "is this signature valid for this key". A version retired with
-`minDecryptionVersion` still verifies — a decryption floor must not invalidate signatures.
+`verify` answers `{ valid }` for a well-formed envelope: `false` means the signature does not match,
+`true` means it does. A value that is not an `agora:sig2` envelope for this key, or a key whose
+material cannot be read, **throws** instead — a malformed signature must not look like a rejected
+one. A version retired with `minDecryptionVersion` still verifies: a decryption floor must not
+invalidate signatures.
 
 ## Public halves
 
@@ -89,8 +97,13 @@ published shape is `{ kty: 'AKP', alg, x, kid }`, where `x` is the raw public ke
 `pq1:` followed by the SHA-256 of those bytes. `jwks()` stays classical-only.
 
 ```ts
-const { type, kid, publicKey } = await crypto.keys.publicKey('orders-pq')
-// type: 'ml-kem-768', kid: 'pq1:…', publicKey: '<base64url raw bytes>'
+const published = await crypto.keys.publicKey('orders-pq')
+// PublicKeyResult is a union: classical keys carry a JWK, PQ keys carry raw bytes.
+if ('publicKey' in published) {
+  published.type    // 'ml-kem-768'
+  published.kid     // 'pq1:…'
+  published.publicKey // '<base64url raw bytes>'
+}
 ```
 
 The stored/published shape — what `listKeys`/`getKey` expose per version, and what the browser's
@@ -117,13 +130,29 @@ const { ciphertext } = await crypto.rewrap({
 // PQ -> PQ, and PQ -> classical, work the same way
 ```
 
+:::warning You cannot encrypt under a KEM key
+
+`encrypt` and `generateDataKey` refuse an ML-KEM key (`unsupported`). The only ways to write to one
+are `rewrap({ toKey })` from an existing ciphertext, and the browser's `sealPqTo`. Plan the cutover
+around that: there is no "start sealing new rows under the KEM key" step, because the verb does not
+exist.
+
+:::
+
 Migration runbook:
 
 1. Create the destination key.
-2. Dual-write in the app (seal new rows under the destination).
-3. `rewrap` existing ciphertexts, in batches, at whatever rate your database tolerates.
-4. Raise `minDecryptionVersion` on the old key once nothing needs it.
-5. Delete the old key.
+2. Keep writing under the current key as usual — nothing changes yet.
+3. `rewrap` existing ciphertexts to the destination, in batches, at whatever rate your database
+   tolerates. Each result is a new envelope bound to the destination; store it where the old value
+   was.
+4. Point the **read** path at the destination key name before you stop writing to the old one.
+5. Raise `minDecryptionVersion` on the old key once nothing reads it.
+6. Delete the old key.
+
+After a rewrap, reads use the destination key name: `decrypt({ key: 'orders-pq', ciphertext })`.
+Reads under an ML-KEM key work fine — `rewrap` writes `agora:kw1`, which `decrypt` opens with that
+key. It is `encrypt` that a KEM key refuses, not `decrypt`.
 
 Capabilities: a cross-key rewrap needs `crypto:rewrap` and `crypto:decrypt` on the source and
 `crypto:rewrap` and `crypto:encrypt` on the destination. It does **not** grant `decrypt` on the
@@ -155,8 +184,22 @@ destination's version does not belong to the source key, so it is not put in the
 
 ## Browser
 
-`@adonis-agora/crypto-react` supports PQ keys in the browser via `@noble/post-quantum`. The
-primitives match the server's, so a browser-sealed value opens on the server and vice versa.
+`@adonis-agora/crypto-react` supports PQ keys in the browser via `@noble/post-quantum`.
+
+The *primitives* are the same — a key expands identically from the same seed, an encapsulation made
+on either side decapsulates on the other, and a signature made on either side verifies on the other.
+That is what the interop tests prove, for all 18 types in both directions.
+
+The *envelopes* are not shared, and this matters when you design a flow:
+
+| Envelope | Written by | Opened by |
+| --- | --- | --- |
+| `agora:pk2:` | browser `sealPqTo` | **browser `openPqWith` only** |
+| `agora:kw1:` | server `rewrap({ toKey })` | **server `decrypt` only** |
+
+A browser-sealed `pk2` does not open with `decrypt`, and a server `kw1` does not open with
+`openPqWith`. Sealing to a person is a browser flow (the device holds the key); wrapping stored data
+on a KEM key is a server flow. Same crypto underneath, two envelopes for two jobs.
 
 ```ts
 import {
@@ -175,7 +218,8 @@ openPqWith(pair, sealed, { aad: 'grant:7' })     // 'laudo do paciente'
 ```
 
 `agora:pk2:<kid>:<kem ct>:<iv>:<tag>:<body>` is ML-KEM + HKDF-SHA256 + AES-256-GCM, the PQ
-counterpart of `agora:pk1`. `pk1` and X25519 are untouched and byte-compatible.
+counterpart of `agora:pk1` — same shape of job (seal to a published half, open where the private key
+lives), different envelope. `pk1` and X25519 are untouched and byte-compatible.
 
 Four things worth knowing:
 
@@ -196,7 +240,7 @@ Four things worth knowing:
 ML-KEM/ML-DSA, the expanded private key for SLH-DSA. It derives the public half from the private
 material and never trusts a supplied one.
 
-:::danger[Key material is labelled, not sniffed]
+:::danger Key material is labelled, not sniffed
 
 Only the length is checked, and that cannot catch every mix-up:
 
@@ -217,38 +261,67 @@ browser with `pqKeyPairFromSeed`.
 
 ## Cost
 
-SLH-DSA signing is the slow path, and the `s` sets are dramatically slower than the `f` sets.
-Measured here (Node 24.22.2, one vCPU, median of three, after a warm-up):
+SLH-DSA signing is the slow path, and the `s` sets are an order of magnitude slower than the `f`
+sets.
+
+These numbers come from five separate benchmark runs on **one shared vCPU**, which is a noisy
+machine: the same type can measure twice as fast in one run as in the next. Each cell is therefore the
+**range across those runs**, not a number to build a budget on. Run `pnpm bench` on your own hardware
+before you size anything.
 
 | Type | Sign | Verify |
 | --- | --- | --- |
-| `ml-dsa-44` | 0.7 ms | 0.3 ms |
-| `ml-dsa-65` | 1.2 ms | 0.2 ms |
-| `ml-dsa-87` | 4.5 ms | 0.3 ms |
-| `slh-dsa-sha2-128f` | 28 ms | 4 ms |
-| `slh-dsa-sha2-192f` | 21 ms | 1 ms |
-| `slh-dsa-sha2-256f` | 46 ms | 1 ms |
-| `slh-dsa-shake-128f` | 34 ms | 2 ms |
-| `slh-dsa-shake-192f` | 54 ms | 3 ms |
-| `slh-dsa-shake-256f` | 108 ms | 3 ms |
-| `slh-dsa-sha2-128s` | 288 ms | 0.9 ms |
-| `slh-dsa-sha2-192s` | 513 ms | 0.6 ms |
-| `slh-dsa-sha2-256s` | 478 ms | 0.8 ms |
-| `slh-dsa-shake-128s` | 1022 ms | 1.1 ms |
-| `slh-dsa-shake-192s` | 1324 ms | 1.1 ms |
-| `slh-dsa-shake-256s` | 1122 ms | 1.7 ms |
+| `ml-dsa-44` | 0.6–1.7 ms | 0.1–0.3 ms |
+| `ml-dsa-65` | 0.9–2.3 ms | 0.2–0.3 ms |
+| `ml-dsa-87` | 1–4.5 ms | 0.3–0.4 ms |
+| `slh-dsa-sha2-128f` | 12–30 ms | 0.8–4 ms |
+| `slh-dsa-sha2-192f` | 21–26 ms | 1.3–1.5 ms |
+| `slh-dsa-sha2-256f` | 45–64 ms | 1.5–1.9 ms |
+| `slh-dsa-shake-128f` | 33–41 ms | 2.1–3.3 ms |
+| `slh-dsa-shake-192f` | 54–76 ms | 2.9–3.3 ms |
+| `slh-dsa-shake-256f` | 108–138 ms | 3.0–3.1 ms |
 
-Key generation is far cheaper in every case (under 150 ms p95, worst outlier ~530 ms), but not free
-at ~150 ms for the slowest SLH-DSA sets, so creating a key is still an operation, not a no-op.
+| Type | Sign | Verify |
+| --- | --- | --- |
+| `slh-dsa-sha2-128s` | 280–400 ms | 0.3–0.9 ms |
+| `slh-dsa-sha2-192s` | 510–850 ms | 0.6–0.7 ms |
+| `slh-dsa-sha2-256s` | 480–700 ms | 0.8–0.9 ms |
+| `slh-dsa-shake-128s` | 840–1400 ms | 0.7–1.1 ms |
+| `slh-dsa-shake-192s` | 1320–1650 ms | 1.1–2.1 ms |
+| `slh-dsa-shake-256s` | 1070–2000 ms | 1.6–2.1 ms |
+
+What is reliable across every run, and what is not:
+
+- **Order of magnitude is reliable.** ML-DSA signs in single-digit milliseconds; SLH-DSA `f` in tens
+  of milliseconds; SLH-DSA `s` in hundreds of milliseconds to ~2 s.
+- **Verify is cheap everywhere**, under 5 ms even for a ~50 KB hash-based signature. Only signing is
+  expensive.
+- **The fine ordering inside a family is not reliable here.** `sha2-256s` measures faster than
+  `sha2-192s` in some runs, and `sha2-128f` has spanned 12–30 ms. Those gaps are smaller than this
+  box's noise. Do not pick a parameter set from these micro-differences; pick by security level and
+  signature size.
+
+Key generation is much cheaper, and its tail is what matters for an event loop (40 samples per type):
+
+| Type | p50 | p95 | max |
+| --- | --- | --- | --- |
+| `ml-kem-*`, `ml-dsa-*`, `slh-dsa-*-f` | ≤ 7 ms | ≤ 14 ms | ≤ 16 ms |
+| `slh-dsa-sha2-128s` / `-192s` / `-256s` | 36–55 ms | 87–163 ms | ≤ 165 ms |
+| `slh-dsa-shake-128s` | 187 ms | 803 ms | 1125 ms |
+| `slh-dsa-shake-192s` | 173 ms | 705 ms | 727 ms |
+| `slh-dsa-shake-256s` | 98 ms | 192 ms | 221 ms |
+
+So `createKey` for the slowest SLH-DSA sets can stall a request for the better part of a second, and
+the tail reaches over a second. Create those keys out of band.
 
 The server runs PQ sign and verify on the libuv threadpool, so a slow signature does not freeze the
-event loop — but it does occupy a thread for up to ~1.3 s, which is a real ceiling on how many SLH-DSA
+event loop — but it does occupy a thread for up to ~2 s, which is a real ceiling on how many SLH-DSA
 `-s` signatures one process can produce per second.
 
-Use `ml-dsa-65` for anything on a request path: it is ~1 ms. Reserve SLH-DSA for long-lived
-material signed rarely — a firmware manifest, a root of trust — where its different hardness
-assumptions are worth the cost. If you want hash-based signatures on a request path, prefer an `f`
-parameter set (tens of milliseconds) over an `s` set (hundreds of milliseconds to over a second).
+Use `ml-dsa-65` for anything on a request path: single-digit milliseconds, every run. Reserve SLH-DSA
+for long-lived material signed rarely — a firmware manifest, a root of trust — where its different
+hardness assumptions are worth the cost. If you do want hash-based signatures on a request path,
+prefer an `f` parameter set (tens of milliseconds) over an `s` set (hundreds to ~2000 ms).
 
 ## See also
 

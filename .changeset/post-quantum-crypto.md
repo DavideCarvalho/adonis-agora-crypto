@@ -3,7 +3,6 @@
 '@adonis-agora/crypto': minor
 '@adonis-agora/crypto-react': minor
 '@adonis-agora/crypto-dashboard': patch
-'@adonis-agora/crypto-integrations': patch
 ---
 
 **Post-quantum cryptography.** Adds the 18 NIST-standardized key types — ML-KEM (FIPS 203), ML-DSA

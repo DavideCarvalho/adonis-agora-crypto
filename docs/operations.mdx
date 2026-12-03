@@ -92,8 +92,11 @@ const { valid } = await crypto.verify({ key: 'webhooks', message: body, signatur
 - `signature` is `agora:sig1:<kid>:<signature>`, verifiable with the crypto kit's `verify()` and the
   key's public JWK. A PQ key emits `agora:sig2:<key>:<version>:<base64url>` instead; the version is
   in the envelope so verification does not try every version (SLH-DSA signatures reach ~50 KB).
-- `verify` answers `{ valid }` and never throws for a bad signature. It accepts every version's
-  public key, so a rotation does not invalidate signatures made before it.
+- `verify` answers `{ valid }` and never throws for a *rejected* signature. It accepts every
+  version's public key, so a rotation does not invalidate signatures made before it.
+- It **does** throw for a malformed envelope or a broken key — for `ed25519`, and for PQ keys, where
+  a value that is not an `agora:sig2` envelope is `invalid`. Only "this signature does not verify" is
+  `{ valid: false }`; anything that is not a signature at all is an error.
 
 ## encapsulate / decapsulate (KEM)
 
@@ -121,16 +124,26 @@ base64url HMAC-SHA256 with the latest version of an `hmac-sha256` key.
 ## Public keys and JWKS
 
 ```ts
-const { kid, jwk, jwks } = await crypto.keys.publicKey('inbox')   // X25519: seal to it
-const all = await crypto.jwks('webhooks')                          // every version, newest first
+const published = await crypto.keys.publicKey('inbox')   // X25519: seal to it
+const all = await crypto.jwks('webhooks')                // every version, newest first
 ```
 
-A caller can seal with the public JWK through the crypto kit:
+`publicKey` returns a union: an `x25519`/`ed25519` key answers `{ key, type, kid, jwk, jwks }`, a
+post-quantum key answers `{ key, type, kid, publicKey }` with raw base64url bytes. Narrow with
+`'jwk' in published` / `'publicKey' in published`.
+
+A caller can seal with the classical public JWK through the crypto kit:
 
 ```ts
 import { sealTo } from '@adonis-agora/crypto/…' // or the app's own crypto-kit copy
-const sealed = sealTo(jwk, 'only the server opens this')
+
+if ('jwk' in published) {
+  const sealed = sealTo(published.jwk, 'only the server opens this')
+}
 ```
+
+For a PQ key there is no JWK: publish `{ kty: 'AKP', alg, x, kid }` and seal in the browser with
+`sealPqTo`, which writes `agora:pk2`. See [Post-quantum](/docs/crypto/post-quantum#browser).
 
 ## Does a key exist?
 
@@ -148,7 +161,7 @@ transports (`keys.has`).
 ## Batches
 
 `encrypt`, `decrypt`, `encapsulate`, `decapsulate`, `sign` and `verify` have batch variants (at most
-100 items; a signature batch is capped at 10, because each one can cost seconds). Answers are in
+100 items; a *signing* batch is capped at 10, because each signature can cost seconds). Answers are in
 input order; a failing item fails the call with its index:
 
 ```ts
