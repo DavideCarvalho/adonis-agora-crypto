@@ -303,6 +303,58 @@ describe('envelope provenance and limits', () => {
   });
 });
 
+describe('published keys never come from the unsealed column', () => {
+  it('jwks does not publish an attacker key swapped into the column', async () => {
+    const { service, store, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'webhook', type: 'ed25519' });
+    const signed = await service.sign(principal, { key: 'webhook', message: 'body' });
+
+    const { generateKeyPair, verify: kitVerify } = await import('../../src/crypto-kit/index.js');
+    const attacker = generateKeyPair('ed25519');
+    const realVersions = store.versions.bind(store);
+    store.versions = async (partition: string, name: string) =>
+      (await realVersions(partition, name)).map((row) => ({
+        ...row,
+        publicKey: { ...attacker.publicKey, kid: row.kid ?? '' },
+      }));
+
+    const published = await service.jwks(principal, 'webhook');
+    // A relying party that trusts this JWKS must not accept the attacker's signature.
+    const forged = (await import('../../src/crypto-kit/index.js')).sign(
+      attacker.privateKey,
+      Buffer.from('body'),
+    );
+    expect(kitVerify(published, 'body', forged)).toBe(false);
+    // The genuine signature still verifies against what was published.
+    expect(kitVerify(published, 'body', signed.signature)).toBe(true);
+  });
+
+  it('serves publicKey and jwks even when the column is nulled', async () => {
+    const { service, store, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'webhook', type: 'ed25519' });
+    await service.createKey(principal, { name: 'orders', type: 'ml-kem-768' });
+    const realVersions = store.versions.bind(store);
+    store.versions = async (partition: string, name: string) =>
+      (await realVersions(partition, name)).map((row) => ({ ...row, publicKey: undefined }));
+    const realVersion = store.version.bind(store);
+    store.version = async (partition: string, name: string, version: number) => {
+      const row = await realVersion(partition, name, version);
+      return row ? { ...row, publicKey: undefined } : row;
+    };
+
+    // The column is a cross-check, not a gate: a usable key stays publishable without it.
+    expect(await service.publicKey(principal, 'webhook')).toMatchObject({
+      key: 'webhook',
+      type: 'ed25519',
+    });
+    expect(await service.publicKey(principal, 'orders')).toMatchObject({
+      key: 'orders',
+      type: 'ml-kem-768',
+    });
+    expect((await service.jwks(principal, 'webhook')).keys).toEqual([]);
+  });
+});
+
 describe('rewrap migration guard', () => {
   it('refuses toKey loudly instead of returning ok for a migration it did not do', async () => {
     const { service, principal } = memoryCrypto();

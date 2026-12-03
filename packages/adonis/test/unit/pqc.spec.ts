@@ -132,3 +132,26 @@ describe('native post-quantum primitives', () => {
     expect(kemAeadKey('b3RoZXI', context)).not.toEqual(base);
   });
 });
+
+describe('verifyPqAsync', () => {
+  it('resolves true/false for good and bad signatures, exactly like verifyPq', async () => {
+    const { verifyPqAsync } = await import('../../src/crypto/pqc.js');
+    const pair = generatePqKeyPair('ml-dsa-44');
+    const message = Buffer.from('body');
+    const signature = signPq('ml-dsa-44', pair.seed, message);
+    expect(await verifyPqAsync('ml-dsa-44', pair.publicKey, message, signature)).toBe(true);
+    expect(await verifyPqAsync('ml-dsa-44', pair.publicKey, Buffer.from('other'), signature)).toBe(
+      false,
+    );
+  });
+
+  it('rejects on a key error instead of reporting a rejected signature', async () => {
+    const { verifyPqAsync } = await import('../../src/crypto/pqc.js');
+    const kem = generatePqKeyPair('ml-kem-768');
+    // A KEM public key is not a signing key: the operation itself errors, and collapsing that into
+    // `false` would make a broken key indistinguishable from a bad signature.
+    await expect(
+      verifyPqAsync('ml-kem-768' as never, kem.publicKey, Buffer.from('body'), 'c2ln'),
+    ).rejects.toThrow();
+  });
+});

@@ -44,7 +44,6 @@ import {
   type SignInput,
   type SignResult,
   sealScope,
-  type StoredPublicKey,
   type VerifyInput,
   type VerifyResult,
   type Whoami,
@@ -1373,9 +1372,8 @@ export class CryptoService {
         );
       }
       const chosen = await this.#versionFor(record, undefined);
-      if (!chosen.publicKey) {
-        throw new CryptoError('unreadable', `crypto: "${name}" has no public key on record`);
-      }
+      // The column is not a gate: `#publicView` derives the half from sealed material, so a key with
+      // a nulled column is still publishable and a nulled column alone is never an error.
       return { result: await this.#publicView(record, chosen) };
     });
   }
@@ -1391,14 +1389,19 @@ export class CryptoService {
         );
       }
       const versions = await this.store.versions(record.partition, record.name);
-      return {
-        result: {
-          keys: versions
-            .map((version) => version.publicKey as StoredPublicKey | undefined)
-            .filter((key): key is PublicJwk => key !== undefined && key.kty === 'OKP')
-            .reverse(),
-        },
-      };
+      // A JWKS is what relying parties verify against, so it is the last place that may trust the
+      // unsealed column: a swapped one would publish the attacker's key under the genuine kid.
+      // Derive each half from that version's sealed material instead; PQ keys have no JWK and are
+      // deliberately absent, exactly as before.
+      const keys: PublicJwk[] = [];
+      for (const version of versions) {
+        if (version.publicKey?.kty !== 'OKP') continue;
+        const material = await this.#material(record, version).catch(() => undefined);
+        if (material?.kind === 'x25519' || material?.kind === 'ed25519') {
+          keys.push(publicJwkOf(material.privateKey));
+        }
+      }
+      return { result: { keys: keys.reverse() } };
     });
   }
 
@@ -1476,6 +1479,7 @@ export class CryptoService {
     principal: CryptoPrincipal,
     items: unknown,
   ): Promise<BatchResult<EncryptResult>> {
+    this.#assertPartition(principal);
     return this.#runBatch(this.#batch<EncryptInput>(items), (item) =>
       this.encrypt(principal, item),
     );
@@ -1485,12 +1489,14 @@ export class CryptoService {
     principal: CryptoPrincipal,
     items: unknown,
   ): Promise<BatchResult<DecryptResult>> {
+    this.#assertPartition(principal);
     return this.#runBatch(this.#batch<DecryptInput>(items), (item) =>
       this.decrypt(principal, item),
     );
   }
 
   async signBatch(principal: CryptoPrincipal, items: unknown): Promise<BatchResult<SignResult>> {
+    this.#assertPartition(principal);
     const batch = this.#batch<SignInput>(items);
     // `#runBatch` is sequential, and one SLH-DSA `s` signature takes 1.6-2.6 s. The generic cap of
     // 100 would hold a request for minutes, so signature batches get a much tighter ceiling.
@@ -1507,6 +1513,7 @@ export class CryptoService {
     principal: CryptoPrincipal,
     items: unknown,
   ): Promise<BatchResult<VerifyResult>> {
+    this.#assertPartition(principal);
     return this.#runBatch(this.#batch<VerifyInput>(items), (item) => this.verify(principal, item));
   }
 
@@ -1514,6 +1521,7 @@ export class CryptoService {
     principal: CryptoPrincipal,
     items: unknown,
   ): Promise<BatchResult<EncapsulateResult>> {
+    this.#assertPartition(principal);
     return this.#runBatch(this.#batch<EncapsulateInput>(items), (item) =>
       this.encapsulate(principal, item),
     );
@@ -1523,6 +1531,7 @@ export class CryptoService {
     principal: CryptoPrincipal,
     items: unknown,
   ): Promise<BatchResult<DecapsulateResult>> {
+    this.#assertPartition(principal);
     return this.#runBatch(this.#batch<DecapsulateInput>(items), (item) =>
       this.decapsulate(principal, item),
     );

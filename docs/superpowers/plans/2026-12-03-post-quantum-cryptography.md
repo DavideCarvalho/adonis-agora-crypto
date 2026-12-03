@@ -1045,10 +1045,11 @@ established is not a trust anchor):
 if (isPqSigningKeyType(record.type)) {
   const parsed = readSig2(signature);
   if (parsed.key !== name) return { result: { key: name, valid: false } };
-  const version = await this.#versionFor(record, parsed.version);
+  const version = await this.#versionFor(record, parsed.version, { ignorePolicy: true });
   // Re-derived from the sealed seed, never the unsealed public_key column.
   const material = await this.#material(record, version);
-  if (!('seed' in material)) throw new CryptoError('unreadable', `crypto: "${name}" is not a ${record.type} key`);
+  if (!('seed' in material) || !isPqSigningKeyType(material.kind))
+    throw new CryptoError('unreadable', `crypto: "${name}" is not a ${record.type} key`);
   const valid = await verifyPqAsync(record.type, material.publicKey, bytes, parsed.signature);
   return { result: { key: name, valid } };
 }
