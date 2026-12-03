@@ -867,9 +867,13 @@ describe('post-quantum service operations', () => {
 
     const other = await service.createKey(principal, { name: 'invoices', type: 'ml-kem-768' });
     expect(other.name).toBe('invoices');
-    expect(() => service.decapsulate(principal, {
-      key: 'orders', ciphertext: first.ciphertext.replace('orders:', 'invoices:'),
-    })).rejects.toMatchObject({ code: 'invalid' });
+    // ML-KEM rejects implicitly: a foreign ciphertext does NOT throw, it opens to an unrelated
+    // secret. Assert that instead of expecting `invalid` (the original plan was wrong here).
+    const renamed = await service.decapsulate(principal, {
+      key: 'invoices', ciphertext: first.ciphertext.replace('orders:', 'invoices:'),
+    });
+    expect(renamed.sharedSecret).not.toBe(first.sharedSecret);
+    expect(Buffer.from(renamed.sharedSecret, 'base64url').length).toBe(32);
   });
 
   it('gates the new verbs and audits them', async () => {
@@ -1033,24 +1037,29 @@ if (material.kind !== 'ed25519') { /* existing error */ }
 ```
 Add `kid` to `CryptoKeyVersionRecord` set by `sealMaterial` (already populated); `chosen.kid` is always present for PQ keys.
 
-In `verify`, insert before the classical `kitVerify` path:
+In `verify`, insert before the classical `kitVerify` path. **As built** (the snippet the plan
+originally carried read `publicKey.x` straight from the stored column, which the Task 4 review
+established is not a trust anchor):
 
 ```ts
 if (isPqSigningKeyType(record.type)) {
   const parsed = readSig2(signature);
-  if (parsed.key !== name) {
-    return { result: { key: name, valid: false } };
-  }
+  if (parsed.key !== name) return { result: { key: name, valid: false } };
   const version = await this.#versionFor(record, parsed.version);
-  const publicKey = version.publicKey;
-  if (!publicKey || publicKey.kty !== 'AKP' || publicKey.alg !== record.type) {
-    throw new CryptoError('unreadable', `crypto: "${name}" has no usable public key`);
-  }
-  return {
-    result: { key: name, valid: verifyPq(record.type, publicKey.x, bytes, parsed.signature) },
-  };
+  // Re-derived from the sealed seed, never the unsealed public_key column.
+  const material = await this.#material(record, version);
+  if (!('seed' in material)) throw new CryptoError('unreadable', `crypto: "${name}" is not a ${record.type} key`);
+  const valid = await verifyPqAsync(record.type, material.publicKey, bytes, parsed.signature);
+  return { result: { key: name, valid } };
 }
 ```
+
+Both PQ verbs go through a `pqCall(...)` wrapper that maps adapter `TypeError`s and Node errors to
+`CryptoError('invalid', …)`; a raw primitive failure must never surface as an untyped 500.
+
+Classical `verify` must also stop reading the OKP column: derive each version's half from its sealed
+private material, skipping versions that will not open (availability, not integrity — a keyring
+problem must not turn a good signature into a rejection).
 
 In `#publicView`, return the right union member:
 
@@ -1871,3 +1880,24 @@ git commit -m "docs: document post-quantum crypto and migration"
 git status --short --branch
 ```
 Expected: clean tree on the current branch. Report the branch and the diff summary; do not merge.
+
+---
+
+## As-built notes (append as work lands; do not re-derive)
+
+**Task 1** — 18 types + KEM contracts in core.
+**Task 2** — `pqc.ts`: sync primitives, strict canonical base64url at the byte boundary.
+**Task 3** — `pq_wire.ts`: `agora:kct1:`/`kw1:`/`sig2:`, exact arity, canonical base64url both ways.
+**Task 4** — `material.ts`: PQ seeds sealed under the existing AAD. The public half is NOT trusted;
+`openMaterial` re-derives it from the seed and compares (timing-safe). `publicKey()` serves the
+derived half. Doctor separates `unsupported` (bad `type` row) from `unreadable` (keyring).
+**Task 5** — service verbs. `signPqAsync`/`verifyPqAsync` run sign/verify on the libuv threadpool;
+signing is the expensive op (SLH-DSA `s` ≈1.6–2.6 s). `pqCall` normalizes adapter errors.
+Classical `verify` derives OKP halves from sealed material instead of the column.
+
+### Corrections to earlier text in this plan
+- The Task 5 test expecting `invalid` when a `kct1` envelope is renamed to another key was wrong:
+  ML-KEM implicit rejection yields a *different secret*, not an error. Assert inequality.
+- "1.5–2 s per sign/keygen" → sign is 1.6–2.6 s for SLH-DSA `s`; keygen is ≤150 ms p95.
+- `kct1` is NOT authenticated: the ciphertext bytes carry no key/version binding. Use `kw1`
+  (AAD-bound) whenever the caller needs to know which key produced a secret.
