@@ -30,10 +30,14 @@
 Conventions to preserve: vitest with `describe`/`it`, explicit imports from `vitest`; tests under `packages/<pkg>/test/**/*.spec.ts`; `memoryCrypto({ now })` from `src/testing/index.ts`; `pnpm --filter <pkg> test` from the repo root.
 
 **Cross-task risks to carry forward (from Task 2 review):**
-- The native adapter is synchronous. SLH-DSA `s` variants take 1.5–2 s per sign/keygen. Tasks 5–7 must avoid stalling the Node event loop (async/threadpool execution or worker threads plus size/rate limits) when exposing these verbs over HTTP/RPC.
+- The native adapter is synchronous. Measured on Node 24.22: **sign** is the expensive op (SLH-DSA `256s` ≈ 2.0 s, `192s` ≈ 1.6 s, `128s` ≈ 2.1 s); **keygen** is much cheaper (≤ ~150 ms p95 for `shake-192s`, worst outlier 534 ms), and ML-KEM/ML-DSA keygen is sub-millisecond. Tasks 5–7 must offload *signing* above all (async/threadpool or worker threads plus size/rate limits); PQ `createKey`/`rotateKey` at ~150 ms is a smaller but real stall, so decide explicitly rather than by omission.
 - The adapter throws `TypeError` for wrong types, bad keys and non-canonical base64url; the service must map those to `CryptoError` codes (`invalid`/`unreadable`). `verifyPq() === false` means only "signature rejected".
 - All wire producers/consumers (Tasks 3, 8) must emit and accept canonical base64url only; `pqc.ts` rejects non-canonical input.
 - Validate 32-byte shared secrets and positive-integer versions at the service boundary before deriving AEAD keys.
+
+**Carried forward from Task 4 spec review:**
+- The PQ public half is derivable from the seed in Node 24.22 (`createPrivateKey({format: raw-seed|raw-private})` → `createPublicKey()` → `export({format: raw-public})`, verified for ML-KEM, ML-DSA and SLH-DSA; ≤0.7 ms). The plan stores the public half unsealed and outside the AAD, so `openMaterial` must cross-check the derived public key against the stored one and treat a mismatch as `unreadable`. Task 5 inherits the same rule for `#material`.
+- `createKey` still allows only the 4 classical types until Task 5; PQ material is not reachable in production before then.
 
 ---
 

@@ -25,6 +25,7 @@ import {
   type HasKeyResult,
   type HmacInput,
   type HmacResult,
+  isPqSigningKeyType,
   isValidKeyName,
   type KeyPolicyInput,
   type OffsetPage,
@@ -1152,12 +1153,19 @@ export class CryptoService {
     return this.#perform(principal, 'verify', name, cryptoScope('verify', name), async () => {
       const record = await this.#keyRecord(principal, name);
       this.#assertType(record, SIGNING_KEY_TYPES, 'verify');
+      if (isPqSigningKeyType(record.type)) {
+        // PQ verification lands with the PQ verbs; a silent `valid: false` for a good signature is
+        // the worst possible answer, so the interim behavior is an explicit refusal.
+        throw new CryptoError(
+          'unsupported',
+          `crypto: verifying ${record.type} signatures is not wired yet`,
+        );
+      }
       const bytes = bytesOf(input.message, input.encoding);
       const signature = assertString(input.signature, 'signature');
       const versions = await this.store.versions(record.partition, record.name);
       // Verification accepts every version's public key: rotation must not invalidate signatures
-      // made before it. PQ public halves are raw bytes with no JWK, so a PQ verify path is added
-      // with its own verbs; here only OKP keys can be fed to the kit.
+      // made before it. Only OKP halves can reach the kit; a `PqPublicKey` is filtered out.
       const keys = versions
         .map((version) => version.publicKey)
         .filter((key): key is PublicJwk => key !== undefined && key.kty === 'OKP');

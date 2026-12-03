@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { CRYPTO_KEY_TYPES, PQ_KEY_TYPES } from '@adonis-agora/crypto-core';
 import { describe, expect, it } from 'vitest';
 import {
   exportableMaterial,
@@ -6,6 +7,7 @@ import {
   openMaterial,
   sealMaterial,
 } from '../../src/crypto/material.js';
+import { derivePqPublicKey } from '../../src/crypto/pqc.js';
 import { testKeyring } from '../../src/testing/index.js';
 
 const keyring = testKeyring();
@@ -47,5 +49,160 @@ describe('post-quantum key material', () => {
       .update(Buffer.from(material.publicKey, 'base64url'))
       .digest('base64url');
     expect(exportableMaterial(material).kid).toBe(`pq1:${expected}`);
+  });
+
+  it('derives the public half from the seed for every PQ type', () => {
+    for (const type of PQ_KEY_TYPES) {
+      const material = generateMaterial(type);
+      if (material.kind !== type) throw new Error('unreachable');
+      expect(derivePqPublicKey(type, material.seed)).toBe(material.publicKey);
+    }
+  });
+
+  it('refuses a public half that does not match the sealed seed', async () => {
+    const material = generateMaterial('ml-kem-768');
+    const sealed = await sealMaterial(keyring, 'shop', 'orders', 3, material);
+    const attacker = generateMaterial('ml-kem-768');
+    if (attacker.kind !== 'ml-kem-768') throw new Error('unreachable');
+    // The AAD still matches, the sealed seed still opens: only the public column was swapped.
+    await expect(
+      openMaterial(keyring, 'shop', 'orders', 3, 'ml-kem-768', sealed.sealed, {
+        kty: 'AKP',
+        alg: 'ml-kem-768',
+        x: attacker.publicKey,
+        kid: `pq1:${attacker.publicKey}`,
+      }),
+    ).rejects.toMatchObject({ code: 'unreadable' });
+  });
+
+  it('refuses a public half whose kid does not match the seed', async () => {
+    const material = generateMaterial('ml-dsa-65');
+    const sealed = await sealMaterial(keyring, 'shop', 'orders', 4, material);
+    if (sealed.publicKey?.kty !== 'AKP') throw new Error('unreachable');
+    await expect(
+      openMaterial(keyring, 'shop', 'orders', 4, 'ml-dsa-65', sealed.sealed, {
+        ...sealed.publicKey,
+        kid: 'pq1:not-the-real-kid',
+      }),
+    ).rejects.toMatchObject({ code: 'unreadable' });
+  });
+
+  it('refuses a stale public half from another version', async () => {
+    const material = generateMaterial('ml-kem-768');
+    const v1 = await sealMaterial(keyring, 'shop', 'orders', 5, material);
+    const v2 = await sealMaterial(keyring, 'shop', 'orders', 6, material);
+    // Same key (so the halves agree), different AAD: v2's sealed blob under v1's public half.
+    await expect(
+      openMaterial(keyring, 'shop', 'orders', 6, 'ml-kem-768', v1.sealed, v2.publicKey),
+    ).rejects.toMatchObject({ code: 'unreadable' });
+    expect(
+      await openMaterial(keyring, 'shop', 'orders', 6, 'ml-kem-768', v2.sealed, v2.publicKey),
+    ).toEqual(material);
+  });
+
+  it('refuses PQ material with no public half on record', async () => {
+    const material = generateMaterial('ml-kem-768');
+    const sealed = await sealMaterial(keyring, 'shop', 'orders', 7, material);
+    await expect(
+      openMaterial(keyring, 'shop', 'orders', 7, 'ml-kem-768', sealed.sealed),
+    ).rejects.toMatchObject({ code: 'unreadable' });
+    await expect(
+      openMaterial(keyring, 'shop', 'orders', 7, 'ml-kem-768', sealed.sealed, {
+        kty: 'OKP',
+        crv: 'Ed25519',
+        x: 'abc',
+        kid: 'classical',
+      }),
+    ).rejects.toMatchObject({ code: 'unreadable' });
+  });
+
+  it('refuses a public half whose alg does not match the key type', async () => {
+    const material = generateMaterial('ml-kem-512');
+    const sealed = await sealMaterial(keyring, 'shop', 'orders', 8, material);
+    if (sealed.publicKey?.kty !== 'AKP') throw new Error('unreachable');
+    await expect(
+      openMaterial(keyring, 'shop', 'orders', 8, 'ml-kem-512', sealed.sealed, {
+        ...sealed.publicKey,
+        alg: 'ml-kem-1024',
+      }),
+    ).rejects.toMatchObject({ code: 'unreadable' });
+  });
+
+  it('refuses a non-string or truncated public half without leaking a TypeError', async () => {
+    const material = generateMaterial('ml-kem-768');
+    const sealed = await sealMaterial(keyring, 'shop', 'orders', 9, material);
+    const base = { kty: 'AKP', alg: 'ml-kem-768', kid: 'pq1:x' } as const;
+    for (const x of [12345, null, undefined, '', {}, material.publicKey.slice(0, 32)]) {
+      await expect(
+        openMaterial(keyring, 'shop', 'orders', 9, 'ml-kem-768', sealed.sealed, { ...base, x }),
+      ).rejects.toMatchObject({ code: 'unreadable' });
+    }
+  });
+
+  it('refuses a tampered sealed blob', async () => {
+    const material = generateMaterial('ml-kem-768');
+    const sealed = await sealMaterial(keyring, 'shop', 'orders', 10, material);
+    const bytes = Buffer.from(sealed.sealed, 'utf8');
+    bytes[bytes.length - 2] = bytes[bytes.length - 2] === 65 ? 66 : 65;
+    await expect(
+      openMaterial(
+        keyring,
+        'shop',
+        'orders',
+        10,
+        'ml-kem-768',
+        bytes.toString('utf8'),
+        sealed.publicKey,
+      ),
+    ).rejects.toMatchObject({ code: 'unreadable' });
+  });
+
+  it('reports an unknown key type as unsupported, not unreadable', async () => {
+    const material = generateMaterial('ml-kem-768');
+    const sealed = await sealMaterial(keyring, 'shop', 'orders', 11, material);
+    await expect(
+      openMaterial(
+        keyring,
+        'shop',
+        'orders',
+        11,
+        'rsa-4096' as keyof typeof CRYPTO_KEY_TYPES,
+        sealed.sealed,
+        sealed.publicKey,
+      ),
+    ).rejects.toMatchObject({ code: 'unsupported' });
+  });
+
+  it('exports the seed as material without leaking the public half', async () => {
+    for (const type of ['ml-kem-768', 'ml-dsa-65', 'slh-dsa-sha2-128f'] as const) {
+      const material = generateMaterial(type);
+      if (material.kind !== type) throw new Error('unreachable');
+      const exported = exportableMaterial(material);
+      expect(exported.material).toBe(material.seed);
+      expect(exported.material).not.toContain(material.publicKey);
+    }
+  });
+
+  it('keeps the classical materials byte-for-byte compatible', async () => {
+    const symmetric = generateMaterial('aes256-gcm');
+    const sealedSymmetric = await sealMaterial(keyring, 'shop', 'symmetric', 1, symmetric);
+    expect(
+      await openMaterial(keyring, 'shop', 'symmetric', 1, 'aes256-gcm', sealedSymmetric.sealed),
+    ).toEqual(symmetric);
+
+    const asymmetric = generateMaterial('ed25519');
+    const sealedAsymmetric = await sealMaterial(keyring, 'shop', 'signer', 1, asymmetric);
+    expect(sealedAsymmetric.publicKey).toMatchObject({ kty: 'OKP', crv: 'Ed25519' });
+    expect(
+      await openMaterial(
+        keyring,
+        'shop',
+        'signer',
+        1,
+        'ed25519',
+        sealedAsymmetric.sealed,
+        sealedAsymmetric.publicKey,
+      ),
+    ).toEqual(asymmetric);
   });
 });

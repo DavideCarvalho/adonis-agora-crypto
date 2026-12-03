@@ -96,6 +96,15 @@ const publicOf = (type: PqKeyType, publicKey: string) =>
     asymmetricKeyType: nodeType(type),
   });
 
+/**
+ * The raw public half implied by a private material. Every one of the 18 PQ types allows this
+ * derivation, which is what lets the keyring cross-check a stored public key against its seed
+ * instead of trusting a database column.
+ */
+export function derivePqPublicKey(type: PqKeyType, seed: string): string {
+  return b64(createPublicKey(privateOf(type, seed)).export({ format: 'raw-public' }));
+}
+
 export function encapsulatePq(type: KemKeyType, publicKey: string) {
   const { ciphertext, sharedKey } = nodeEncapsulate(publicOf(type, publicKey));
   return { ciphertext: b64(ciphertext), sharedSecret: b64(sharedKey) };

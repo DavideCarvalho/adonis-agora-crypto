@@ -511,7 +511,11 @@ export interface ExportKeyResult {
   key: string;
   type: CryptoKeyType;
   version: number;
-  /** The private key: base64url bytes for symmetric types, a private JWK for asymmetric ones. */
+  /**
+   * The private key: base64url bytes for symmetric types, a private JWK for `x25519`/`ed25519`,
+   * and base64url private material for post-quantum types (a seed for ML-KEM/ML-DSA; the expanded
+   * `raw-private` key for SLH-DSA).
+   */
   material: string | Record<string, unknown>;
   kid?: string;
 }

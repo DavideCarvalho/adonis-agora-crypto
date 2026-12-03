@@ -1,7 +1,8 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   CryptoError,
   type CryptoKeyType,
+  isCryptoKeyType,
   isKemKeyType,
   isPqSigningKeyType,
   type PqKeyType,
@@ -10,14 +11,15 @@ import {
 } from '@adonis-agora/crypto-core';
 import { generateKeyPair, type Keyring, type OkpJwk, open, seal } from '../crypto-kit/index.js';
 import { keyMaterialAad } from './keyring.js';
-import { generatePqKeyPair } from './pqc.js';
+import { derivePqPublicKey, generatePqKeyPair } from './pqc.js';
 
 /**
  * One version's key material, in memory only. `aes256-gcm` and `hmac-sha256` are 32 random bytes
  * (base64url); `x25519` and `ed25519` are the kit's OKP JWKs (the pair lives together, and only
- * the private one is sealed). Post-quantum types keep the private material in `seed` and the
- * public half as raw base64url bytes: `raw-seed` (32/64 bytes) for ML-KEM and ML-DSA, an expanded
- * `raw-private` key (64/96/128 bytes) for SLH-DSA, which has no seed format in Node 24.
+ * the private one is sealed). Post-quantum types keep the private material in `seed` and the public
+ * half as raw base64url bytes. `seed` is a real seed for ML-KEM (64 bytes) and ML-DSA (32 bytes),
+ * and the expanded `raw-private` key for SLH-DSA (64/96/128 bytes by parameter set), because Node
+ * 24 has no seed format for SLH-DSA.
  */
 export type KeyMaterial =
   | { kind: 'aes256-gcm'; key: string }
@@ -84,8 +86,9 @@ export async function sealMaterial(
 
 /**
  * Opens one version's material. A wrong key, a moved row or tampering is `unreadable`. PQ material
- * also needs the public half recorded on the version: it cannot be recovered from the seed alone,
- * and the stored copy is what every export and verification uses.
+ * carries the public half in `public_key`, which sits outside the sealed payload and outside the
+ * AAD; it is therefore never trusted. The half is re-derived from the seed and compared, so a
+ * swapped column is `unreadable` instead of silently encapsulating to somebody else's key.
  */
 export async function openMaterial(
   keyring: Keyring,
@@ -96,6 +99,9 @@ export async function openMaterial(
   sealed: string,
   publicKey?: StoredPublicKey,
 ): Promise<KeyMaterial> {
+  if (!isCryptoKeyType(type)) {
+    throw new CryptoError('unsupported', `crypto: ${String(type)} is not a known key type`);
+  }
   let text: string;
   try {
     text = await open(keyring, sealed, { aad: keyMaterialAad(partition, name, version) });
@@ -117,7 +123,22 @@ export async function openMaterial(
       if (publicKey?.kty !== 'AKP' || publicKey.alg !== type) {
         throw new Error('no public half on record');
       }
-      return { kind: type, seed: parsed.seed, publicKey: publicKey.x };
+      if (typeof publicKey.x !== 'string' || publicKey.x === '') {
+        throw new Error('public half is not a string');
+      }
+      // Re-deriving also validates the seed's length and format for this parameter set.
+      const derived = derivePqPublicKey(type, parsed.seed);
+      const stored = Buffer.from(publicKey.x, 'base64url');
+      if (
+        stored.length !== Buffer.byteLength(derived, 'base64url') ||
+        !timingSafeEqual(stored, Buffer.from(derived, 'base64url'))
+      ) {
+        throw new Error('public half does not match the seed');
+      }
+      if (publicKey.kid !== pqKid(derived)) {
+        throw new Error('public half kid does not match the seed');
+      }
+      return { kind: type, seed: parsed.seed, publicKey: derived };
     }
     const privateKey = JSON.parse(text) as OkpJwk;
     if (privateKey?.kty !== 'OKP' || typeof privateKey.d !== 'string') throw new Error('no d');
