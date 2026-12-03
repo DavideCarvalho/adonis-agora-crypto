@@ -28,7 +28,6 @@ import {
   isValidKeyName,
   type KeyPolicyInput,
   type OffsetPage,
-  type PqKeyType,
   type PublicJwk,
   type PublicKeyResult,
   type RewrapInput,
@@ -1037,6 +1036,10 @@ export class CryptoService {
   async rewrap(principal: CryptoPrincipal, input: RewrapInput): Promise<RewrapResult> {
     this.#assertPartition(principal);
     this.#ownPartitionOnly(principal, input, 'rewrap');
+    // Task 6 replaces this with real cross-key migration; today toKey would be silently ignored.
+    if (input?.toKey !== undefined) {
+      throw new CryptoError('unsupported', 'crypto: rewrap toKey is not supported yet');
+    }
     const name = assertString(input?.key, 'key');
     const context = assertContext(input.context);
     return this.#perform(
@@ -1232,7 +1235,7 @@ export class CryptoService {
     if (stored.kty === 'AKP') {
       return {
         key: record.name,
-        type: record.type as PqKeyType,
+        type: stored.alg,
         kid: version.kid,
         publicKey: stored.x,
       };

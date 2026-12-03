@@ -20,6 +20,9 @@ describe('post-quantum vocabulary', () => {
     expect(KEM_KEY_TYPES).toEqual(['ml-kem-512', 'ml-kem-768', 'ml-kem-1024']);
     expect(PQ_SIGNING_KEY_TYPES).toHaveLength(15);
     expect(CRYPTO_KEY_TYPES).toContain('slh-dsa-shake-256s');
+    expect(CRYPTO_KEY_TYPES).toEqual(
+      expect.arrayContaining([...KEM_KEY_TYPES, ...PQ_SIGNING_KEY_TYPES]),
+    );
     expect(isCryptoKeyType('ml-kem-768')).toBe(true);
     expect(isCryptoKeyType('rsa')).toBe(false);
     expect(isKemKeyType('ml-dsa-65')).toBe(false);
@@ -37,7 +40,9 @@ describe('post-quantum vocabulary', () => {
     expect(CRYPTO_OPERATIONS).toContain('encapsulate');
     expect(CRYPTO_OPERATIONS).toContain('decapsulate');
     expect(CRYPTO_AUDIT_OPERATIONS).toContain('encapsulate');
+    expect(CRYPTO_AUDIT_OPERATIONS).toContain('decapsulate');
     expect(CRYPTO_WILDCARDS).toContain('crypto:encapsulate:*');
+    expect(CRYPTO_WILDCARDS).toContain('crypto:decapsulate:*');
     expect(cryptoScope('decapsulate', 'orders')).toBe('crypto:decapsulate:orders');
   });
 });

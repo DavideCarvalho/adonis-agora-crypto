@@ -365,4 +365,17 @@ describe('cryptoServerSigner', () => {
     expect(await signer.verify('other', signature)).toBe(false);
     expect((await signer.publicKey()).kid).toBe('k1');
   });
+
+  it('rejects a PQ public key, which has no JWK for the kit', async () => {
+    const { url } = await fakeServer({
+      'GET /_crypto/v1/keys/pq/public': () => ({
+        key: 'pq',
+        type: 'ml-dsa-65',
+        kid: 'p1',
+        publicKey: 'AQID',
+      }),
+    });
+    const signer = cryptoServerSigner({ client: client(url), key: 'pq' });
+    await expect(signer.publicKey()).rejects.toMatchObject({ code: 'unsupported' });
+  });
 });
