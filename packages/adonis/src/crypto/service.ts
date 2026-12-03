@@ -44,6 +44,7 @@ import {
   type SignInput,
   type SignResult,
   sealScope,
+  type StoredPublicKey,
   type VerifyInput,
   type VerifyResult,
   type Whoami,
@@ -407,28 +408,59 @@ export class CryptoService {
   /* Keys                                                                                        */
   /* ------------------------------------------------------------------------------------------ */
 
-  #versionView(record: CryptoKeyRecord, version: CryptoKeyVersionRecord): CryptoKeyVersionView {
+  /**
+   * One version as the console and the client see it. The public half is derived from sealed
+   * material, never copied from the `public_key` column: the dashboard renders this as "what a
+   * caller ... verifies a signature with", so a swapped column would hand out an attacker's key as
+   * a trust anchor under the genuine kid. A version that will not open simply omits the half.
+   */
+  async #versionView(
+    record: CryptoKeyRecord,
+    version: CryptoKeyVersionRecord,
+  ): Promise<CryptoKeyVersionView> {
     const status =
       version.version === record.latestVersion
         ? 'latest'
         : version.version >= record.minDecryptionVersion
           ? 'decryptable'
           : 'retired';
+    const publicKey = await this.#derivedPublicKey(record, version);
     return {
       version: version.version,
       createdAt: version.createdAt,
       createdBy: version.createdBy,
       status,
       ...(version.kid !== undefined ? { kid: version.kid } : {}),
-      ...(version.publicKey !== undefined ? { publicKey: version.publicKey } : {}),
+      ...(publicKey !== undefined ? { publicKey } : {}),
     };
+  }
+
+  /** The published half of one version, or `undefined` when its material will not open. */
+  async #derivedPublicKey(
+    record: CryptoKeyRecord,
+    version: CryptoKeyVersionRecord,
+  ): Promise<StoredPublicKey | undefined> {
+    const material = await this.#material(record, version).catch(() => undefined);
+    if (material === undefined) return undefined;
+    if (material.kind === 'x25519' || material.kind === 'ed25519') {
+      return publicJwkOf(material.privateKey);
+    }
+    if ('seed' in material) {
+      return {
+        kty: 'AKP',
+        alg: material.kind,
+        x: material.publicKey,
+        kid: version.kid ?? '',
+      };
+    }
+    return undefined;
   }
 
   async #view(record: CryptoKeyRecord): Promise<CryptoKeyView> {
     const versions = await this.store.versions(record.partition, record.name);
     return {
       ...record,
-      versions: versions.map((version) => this.#versionView(record, version)),
+      versions: await Promise.all(versions.map((version) => this.#versionView(record, version))),
     };
   }
 

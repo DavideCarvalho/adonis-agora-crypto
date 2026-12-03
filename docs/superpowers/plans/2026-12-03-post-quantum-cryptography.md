@@ -806,7 +806,7 @@ export function symmetricKeyOf(material: KeyMaterial): Buffer {
 }
 ```
 
-The PQ branch of `openMaterial` needs the public half from the version row; Task 5 updates `service.ts#material` to pass `version.publicKey` as the seventh argument. Fix the Task 3 test accordingly: pass `sealed.publicKey` to both `openMaterial` calls.
+The PQ branch of `openMaterial` takes the public half from the version row as an **optional cross-check**, not as the source of truth: Task 5 updates `service.ts#material` to pass `version.publicKey` as the seventh argument, and `openMaterial` re-derives the half from the seed and compares. A nulled column is fine; a mismatched one is `unreadable`. Fix the Task 3 test accordingly: pass `sealed.publicKey` to both `openMaterial` calls.
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
@@ -1062,29 +1062,41 @@ Classical `verify` must also stop reading the OKP column: derive each version's 
 private material, skipping versions that will not open (availability, not integrity — a keyring
 problem must not turn a good signature into a rejection).
 
-In `#publicView`, return the right union member:
+In `#publicView`, return the right union member. **The public half is always derived; never read
+`version.publicKey` as the value to publish** — that column sits outside the keyring AAD:
 
 ```ts
-#publicView(record: CryptoKeyRecord, version: CryptoKeyVersionRecord): PublicKeyResult {
-  const stored = version.publicKey;
-  if (!stored || !version.kid) throw new CryptoError('unreadable', ...);
-  if (stored.kty === 'AKP') {
-    return { key: record.name, type: stored.alg, kid: version.kid, publicKey: stored.x };
+async #publicView(record, version): Promise<PublicKeyResult> {
+  if (!version.kid) throw new CryptoError('unreadable', ...);
+  const material = await this.#material(record, version);
+  if (record.type === 'x25519' || record.type === 'ed25519') {
+    const jwk = publicJwkOf(material.privateKey);
+    return { key: record.name, type: record.type, kid: version.kid, jwk, jwks: { keys: [jwk] } };
   }
-  return { key: record.name, type: record.type as 'x25519' | 'ed25519', kid: version.kid,
-    jwk: stored, jwks: { keys: [stored] } };
+  return { key: record.name, type: material.kind, kid: version.kid, publicKey: material.publicKey };
 }
 ```
 
-In `jwks`, filter to OKP only and change the return type to `{ keys: PublicJwk[] }`:
+In `jwks`, filter to OKP only and derive each half from sealed material:
 
 ```ts
 async jwks(principal, name): Promise<{ keys: PublicJwk[] }> {
   // ... same service call ...
-  keys: versions.map((version) => version.publicKey)
-    .filter((key): key is PublicJwk => key?.kty === 'OKP').reverse(),
+  const keys: PublicJwk[] = [];
+  for (const version of versions) {
+    if (version.publicKey?.kty !== 'OKP') continue; // decides *whether* to derive, nothing more
+    const material = await this.#material(record, version).catch(() => undefined);
+    if (material?.kind === 'x25519' || material?.kind === 'ed25519') {
+      keys.push(publicJwkOf(material.privateKey));
+    }
+  }
+  return { result: { keys: keys.reverse() } };
 }
 ```
+
+The same rule applies to `#versionView`: the console renders `versions[].publicKey` under "what a
+caller verifies a signature with", so copying the column there publishes an attacker's half under
+the genuine kid. Derive it (the method becomes async).
 (import `PublicJwk` from core).
 
 Add batches after `verifyBatch`:

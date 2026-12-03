@@ -329,6 +329,29 @@ describe('published keys never come from the unsealed column', () => {
     expect(kitVerify(published, 'body', signed.signature)).toBe(true);
   });
 
+  it('does not leak the attacker key through the version view the console renders', async () => {
+    const { service, store, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'webhook', type: 'ed25519' });
+    const genuine = await service.publicKey(principal, 'webhook');
+
+    const { generateKeyPair } = await import('../../src/crypto-kit/index.js');
+    const attacker = generateKeyPair('ed25519');
+    const realVersions = store.versions.bind(store);
+    store.versions = async (partition: string, name: string) =>
+      (await realVersions(partition, name)).map((row) => ({
+        ...row,
+        publicKey: { ...attacker.publicKey, kid: row.kid ?? '' },
+      }));
+
+    // The console renders `versions[].publicKey` as "what a caller verifies a signature with".
+    const view = await service.getKey(principal, 'webhook');
+    const published = view.versions[0]?.publicKey;
+    if (published?.kty !== 'OKP') throw new Error('expected an OKP half');
+    expect(published.x).not.toBe(attacker.publicKey.x);
+    if (genuine.jwk === undefined) throw new Error('unreachable');
+    expect(published.x).toBe(genuine.jwk.x);
+  });
+
   it('serves publicKey and jwks even when the column is nulled', async () => {
     const { service, store, principal } = memoryCrypto();
     await service.createKey(principal, { name: 'webhook', type: 'ed25519' });
