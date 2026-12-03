@@ -42,7 +42,7 @@ Use it on your own hardware; the numbers move by up to ~2× between runs on a lo
 | SLH-DSA `-s` | 0.3–2.3 s | 1–5 ms |
 
 ML-KEM encapsulation and decapsulation are tens to hundreds of microseconds. Key generation is where
-the surprise is: the SLH-DSA `s` sets take 50–450 ms at p50 with a p95 up to ~1.5 s, so `createKey` or
+the surprise is: the SLH-DSA `s` sets take 30–160 ms at p50 with a p95 up to ~450 ms, so `createKey` or
 `rotateKey` on one of those can stall a request. Create them out of band. The `-f` sets sign fast but
 still take 0.5–7 ms at p50 to generate a key, so they are not as free as ML-KEM or ML-DSA.
 

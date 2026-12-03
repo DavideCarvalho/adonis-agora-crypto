@@ -214,12 +214,17 @@ for (const type of ['ml-kem-512', 'ml-kem-768', 'ml-kem-1024']) {
   kemRows.push({ type, encapsulateMs: median(encaps), decapsulateMs: median(decaps) });
 }
 const keygenRows = [];
-// Every SLH-DSA type contains "-s" (inside "slh-dsa"), so the slow-set test has to look at the
-// parameter suffix. The small sets are rare and expensive, the fast ones cheap, hence the counts.
-const SLOW_SETS = /-s$/;
+// The parameter suffix is the last char: `...-128s` is a small (slow, expensive) set, `...-128f` is
+// the fast one. Matching on "s" inside "slh-dsa" would catch everything, so anchor on the digit:s
+// boundary. Note that `-s$` itself matches NOTHING here, because the name ends in "-128s".
+const SLOW_SETS = /[0-9]s$/;
 for (const type of [
+  'ml-kem-512',
   'ml-kem-768',
+  'ml-kem-1024',
+  'ml-dsa-44',
   'ml-dsa-65',
+  'ml-dsa-87',
   'slh-dsa-sha2-128f',
   'slh-dsa-sha2-192f',
   'slh-dsa-sha2-256f',

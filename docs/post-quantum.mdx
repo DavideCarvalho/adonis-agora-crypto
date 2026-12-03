@@ -320,14 +320,15 @@ magnitude and for the shape of the cost — not as a budget for your hardware.
 | SLH-DSA `-f` (fast signing) | 15–250 ms | 1–9 ms |
 | SLH-DSA `-s` (small signature) | 0.3–2.3 s | 1–5 ms |
 
-Key generation is cheaper than signing, but its tail is what ruins an event loop (30 samples for the
-`s` sets, 60 for the rest, so the p95 is a real percentile rather than the maximum):
+Key generation is cheaper than signing, but its tail is what ruins an event loop. Every type is
+sampled 30 times (`s` sets) or 60 times (the rest), so the p95 is a real percentile rather than the
+maximum:
 
 | Family | p50 | p95 |
 | --- | --- | --- |
 | `ml-kem-*`, `ml-dsa-*` | under 1 ms | under 3 ms |
 | `slh-dsa-*-f` | 0.5–7 ms | up to ~13 ms |
-| `slh-dsa-*-s` | 35–160 ms | up to ~400 ms |
+| `slh-dsa-*-s` | 30–160 ms | up to ~450 ms |
 
 SLH-DSA `-f` is the surprise in that table: it signs fast, but generating one is milliseconds, not
 microseconds, and the `s` sets are slower still. On a loaded box these move by 2–4× between runs, so

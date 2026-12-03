@@ -33,7 +33,7 @@ On the side that has the data (the patient's session, or a worker that already h
 
 ```ts
 // The crypto kit is copied into every Agora lib and into the app that seals:
-import { sealTo } from './crypto-kit/index.js'
+import { sealTo } from '@adonis-agora/crypto-react'
 
 const shared = sealTo(publicJwk, JSON.stringify({ examId, pdfUrl, notes }), {
   aad: `grant:${grant.id}`,
@@ -47,7 +47,7 @@ database, a backup, the crypto server and every log see ciphertext only.
 ## 3. Only the recipient opens it
 
 ```ts
-import { openWith } from './crypto-kit/index.js'
+import { openWith } from '@adonis-agora/crypto-react'
 
 const payload = JSON.parse(openWith(recipientPrivateJwk, grant.shared, { aad: `grant:${grant.id}` }))
 ```
