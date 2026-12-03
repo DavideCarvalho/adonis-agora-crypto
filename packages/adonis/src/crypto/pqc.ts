@@ -118,6 +118,26 @@ export function signPq(type: PqSigningKeyType, seed: string, message: Uint8Array
   return b64(nodeSign(null, message, privateOf(type, seed)));
 }
 
+/**
+ * The same signature as {@link signPq}, computed on the libuv threadpool. SLH-DSA `s` parameter
+ * sets take 1.6–2.6 s per signature, which would freeze the event loop for every other request;
+ * the service must use this variant. The output is identical, SLH-DSA signing is deterministic.
+ */
+export function signPqAsync(
+  type: PqSigningKeyType,
+  seed: string,
+  message: Uint8Array,
+): Promise<string> {
+  // Key construction stays outside the callback: a bad key is a caller error and must reject.
+  const key = privateOf(type, seed);
+  return new Promise((resolve, reject) => {
+    nodeSign(null, message, key, (error, signature) => {
+      if (error) reject(error);
+      else resolve(b64(signature));
+    });
+  });
+}
+
 export function verifyPq(
   type: PqSigningKeyType,
   publicKey: string,
@@ -132,6 +152,20 @@ export function verifyPq(
   } catch {
     return false;
   }
+}
+
+/** The threadpool variant of {@link verifyPq}; same contract, only the signature is `false`. */
+export function verifyPqAsync(
+  type: PqSigningKeyType,
+  publicKey: string,
+  message: Uint8Array,
+  signature: string,
+): Promise<boolean> {
+  const key = publicOf(type, publicKey);
+  const sig = raw(signature);
+  return new Promise((resolve) => {
+    nodeVerify(null, message, key, sig, (error, valid) => resolve(error ? false : valid));
+  });
 }
 
 /** HKDF-SHA256: a raw KEM secret is never used directly as an AES key. */

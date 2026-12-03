@@ -1,0 +1,268 @@
+import { CRYPTO_SCOPES, CryptoError } from '@adonis-agora/crypto-core';
+import { describe, expect, it } from 'vitest';
+import { memoryCrypto } from '../../src/testing/index.js';
+
+describe('post-quantum service operations', () => {
+  it('creates a PQ key, encapsulates to the latest version and decapsulates', async () => {
+    const { service, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'orders', type: 'ml-kem-768' });
+    const first = await service.encapsulate(principal, { key: 'orders', context: 'boot' });
+    expect(first.ciphertext.startsWith('agora:kct1:orders:1:')).toBe(true);
+    expect(Buffer.from(first.sharedSecret, 'base64url').length).toBe(32);
+    expect(
+      await service.decapsulate(principal, { key: 'orders', ciphertext: first.ciphertext }),
+    ).toEqual({ key: 'orders', version: 1, sharedSecret: first.sharedSecret });
+
+    await service.rotateKey(principal, 'orders');
+    const second = await service.encapsulate(principal, { key: 'orders' });
+    expect(second.version).toBe(2);
+    expect(
+      await service.decapsulate(principal, { key: 'orders', ciphertext: second.ciphertext }),
+    ).toMatchObject({ version: 2 });
+  });
+
+  it('produces a fresh secret per encapsulation and never reuses one', async () => {
+    const { service, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'orders', type: 'ml-kem-768' });
+    const a = await service.encapsulate(principal, { key: 'orders' });
+    const b = await service.encapsulate(principal, { key: 'orders' });
+    expect(a.sharedSecret).not.toBe(b.sharedSecret);
+    expect(a.ciphertext).not.toBe(b.ciphertext);
+  });
+
+  it('decapsulates an older version after a rotation, down to the policy floor', async () => {
+    const { service, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'orders', type: 'ml-kem-768' });
+    const first = await service.encapsulate(principal, { key: 'orders' });
+    await service.rotateKey(principal, 'orders');
+    // A rotation alone must not break ciphertexts already handed out.
+    expect(
+      await service.decapsulate(principal, { key: 'orders', ciphertext: first.ciphertext }),
+    ).toMatchObject({ version: 1, sharedSecret: first.sharedSecret });
+
+    await service.updateKeyPolicy(principal, 'orders', { minDecryptionVersion: 2 });
+    await expect(
+      service.decapsulate(principal, { key: 'orders', ciphertext: first.ciphertext }),
+    ).rejects.toMatchObject({ code: 'invalid' });
+  });
+
+  it('gives a different secret, never the original, for a ciphertext renamed to another key', async () => {
+    const { service, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'orders', type: 'ml-kem-768' });
+    await service.createKey(principal, { name: 'invoices', type: 'ml-kem-768' });
+    const first = await service.encapsulate(principal, { key: 'orders' });
+    // ML-KEM decapsulation rejects implicitly: a foreign ciphertext does not error, it yields an
+    // unrelated secret. That is the security property, so assert it directly instead of expecting
+    // a throw. Hiding provenance needs the AEAD-bound `kw1` format, not the raw `kct1`.
+    const renamed = await service.decapsulate(principal, {
+      key: 'invoices',
+      ciphertext: first.ciphertext.replace('orders:', 'invoices:'),
+    });
+    expect(renamed.sharedSecret).not.toBe(first.sharedSecret);
+    expect(Buffer.from(renamed.sharedSecret, 'base64url').length).toBe(32);
+  });
+
+  it('refuses a ciphertext that is not an agora:kct1 envelope', async () => {
+    const { service, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'orders', type: 'ml-kem-768' });
+    for (const ciphertext of ['', 'agora:ct1:orders:1:AAAA', 'agora:kct1:orders:1', 'junk']) {
+      await expect(
+        service.decapsulate(principal, { key: 'orders', ciphertext }),
+      ).rejects.toMatchObject({ code: 'invalid' });
+    }
+  });
+
+  it('gates the new verbs and audits them', async () => {
+    const { service, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'orders', type: 'ml-kem-768' });
+    const denied = { ...principal, capabilities: [CRYPTO_SCOPES.keysRead] };
+    await expect(service.encapsulate(denied, { key: 'orders' })).rejects.toMatchObject({
+      code: 'forbidden',
+    });
+    const page = await service.audit(principal, { page: 1, size: 50 });
+    expect(
+      page.data.some((row) => row.operation === 'encapsulate' && row.result === 'denied'),
+    ).toBe(true);
+  });
+
+  it('signs and verifies with ML-DSA and SLH-DSA, selecting the version from sig2', async () => {
+    for (const type of ['ml-dsa-65', 'slh-dsa-sha2-128f'] as const) {
+      const { service, principal } = memoryCrypto();
+      await service.createKey(principal, { name: 'webhook', type });
+      const signed = await service.sign(principal, { key: 'webhook', message: 'body' });
+      expect(signed.signature.startsWith('agora:sig2:webhook:1:')).toBe(true);
+      expect(
+        await service.verify(principal, {
+          key: 'webhook',
+          message: 'body',
+          signature: signed.signature,
+        }),
+      ).toEqual({ key: 'webhook', valid: true });
+      expect(
+        (
+          await service.verify(principal, {
+            key: 'webhook',
+            message: 'other',
+            signature: signed.signature,
+          })
+        ).valid,
+      ).toBe(false);
+    }
+  });
+
+  it('keeps old PQ signatures verifiable after a rotation', async () => {
+    const { service, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'webhook', type: 'ml-dsa-65' });
+    const first = await service.sign(principal, { key: 'webhook', message: 'body' });
+    await service.rotateKey(principal, 'webhook');
+    expect(first.signature.startsWith('agora:sig2:webhook:1:')).toBe(true);
+    expect(
+      await service.verify(principal, {
+        key: 'webhook',
+        message: 'body',
+        signature: first.signature,
+      }),
+    ).toEqual({ key: 'webhook', valid: true });
+  });
+
+  it('reports valid:false, not an error, for a PQ signature made by another key', async () => {
+    const { service, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'webhook', type: 'ml-dsa-65' });
+    await service.createKey(principal, { name: 'other', type: 'ml-dsa-65' });
+    const foreign = await service.sign(principal, { key: 'other', message: 'body' });
+    expect(
+      (
+        await service.verify(principal, {
+          key: 'webhook',
+          message: 'body',
+          signature: foreign.signature.replace('sig2:other:', 'sig2:webhook:'),
+        })
+      ).valid,
+    ).toBe(false);
+  });
+
+  it('exposes a PQ public half without putting it in JWKS', async () => {
+    const { service, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'orders', type: 'ml-kem-768' });
+    const view = await service.publicKey(principal, 'orders');
+    expect(view).toMatchObject({ key: 'orders', type: 'ml-kem-768' });
+    if (!('publicKey' in view)) throw new Error('expected a PQ public key');
+    expect(view.publicKey).toBeTypeOf('string');
+    expect((await service.jwks(principal, 'orders')).keys).toEqual([]);
+  });
+
+  it('lets a client encapsulate with the exported public key and the server decapsulate', async () => {
+    const { service, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'orders', type: 'ml-kem-768' });
+    const view = await service.publicKey(principal, 'orders');
+    if (!('publicKey' in view)) throw new Error('expected a PQ public key');
+    const { encapsulatePq } = await import('../../src/crypto/pqc.js');
+    const { ciphertext } = encapsulatePq('ml-kem-768', view.publicKey);
+    const { buildKct } = await import('../../src/crypto/pq_wire.js');
+    const opened = await service.decapsulate(principal, {
+      key: 'orders',
+      ciphertext: buildKct('orders', 1, ciphertext),
+    });
+    expect(opened.version).toBe(1);
+    expect(Buffer.from(opened.sharedSecret, 'base64url').length).toBe(32);
+  });
+
+  it('refuses PQ types on encrypt and classical types on encapsulate', async () => {
+    const { service, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'kem', type: 'ml-kem-768' });
+    await service.createKey(principal, { name: 'aes', type: 'aes256-gcm' });
+    await service.createKey(principal, { name: 'signer', type: 'ml-dsa-65' });
+    await expect(service.encrypt(principal, { key: 'kem', plaintext: 'x' })).rejects.toMatchObject({
+      code: 'unsupported',
+    });
+    await expect(service.encapsulate(principal, { key: 'aes' })).rejects.toMatchObject({
+      code: 'unsupported',
+    });
+    // A signing key is not a KEM, and a KEM is not a signer.
+    await expect(service.encapsulate(principal, { key: 'signer' })).rejects.toMatchObject({
+      code: 'unsupported',
+    });
+    await expect(service.sign(principal, { key: 'kem', message: 'x' })).rejects.toMatchObject({
+      code: 'unsupported',
+    });
+  });
+
+  it('batches encapsulate and decapsulate in order', async () => {
+    const { service, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'orders', type: 'ml-kem-768' });
+    const batch = await service.encapsulateBatch(principal, [{ key: 'orders' }, { key: 'orders' }]);
+    expect(batch.results).toHaveLength(2);
+    const opened = await service.decapsulateBatch(
+      principal,
+      batch.results.map((item) => ({ key: 'orders', ciphertext: item.ciphertext })),
+    );
+    expect(opened.results.map((row) => row.sharedSecret)).toEqual(
+      batch.results.map((row) => row.sharedSecret),
+    );
+  });
+
+  it('keeps every PQ type usable end to end', async () => {
+    const { service, principal } = memoryCrypto();
+    const types = ['ml-kem-512', 'ml-kem-768', 'ml-kem-1024'] as const;
+    for (const type of types) {
+      await service.createKey(principal, { name: `k-${type}`, type });
+      const wrapped = await service.encapsulate(principal, { key: `k-${type}` });
+      const opened = await service.decapsulate(principal, {
+        key: `k-${type}`,
+        ciphertext: wrapped.ciphertext,
+      });
+      expect(opened.sharedSecret).toBe(wrapped.sharedSecret);
+    }
+  });
+
+  it('maps adapter failures to CryptoError codes at the boundary', async () => {
+    const { service, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'orders', type: 'ml-kem-768' });
+    // A well-formed envelope whose ciphertext bytes are not a valid ML-KEM ciphertext.
+    const forged = 'agora:kct1:orders:1:AAAA';
+    const error = await service
+      .decapsulate(principal, { key: 'orders', ciphertext: forged })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(CryptoError);
+    expect(['invalid', 'unreadable']).toContain((error as CryptoError).code);
+  });
+});
+
+describe('classical verification integrity', () => {
+  it('ignores a tampered OKP public column and still answers from the sealed key', async () => {
+    const { service, store, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'webhook', type: 'ed25519' });
+    const signed = await service.sign(principal, { key: 'webhook', message: 'body' });
+
+    // Attacker replaces the published half with their own, keeping the genuine kid.
+    const { generateKeyPair } = await import('../../src/crypto-kit/index.js');
+    const attacker = generateKeyPair('ed25519');
+    const row = await store.version('shop', 'webhook', 1);
+    if (!row) throw new Error('unreachable');
+    store.version = async () => ({
+      ...row,
+      publicKey: { ...attacker.publicKey, kid: row.kid ?? '' },
+    });
+
+    // The real signature still verifies (the sealed private key is the source of truth) ...
+    expect(
+      (
+        await service.verify(principal, {
+          key: 'webhook',
+          message: 'body',
+          signature: signed.signature,
+        })
+      ).valid,
+    ).toBe(true);
+    // ... and a signature made with the attacker's key does not.
+    expect(
+      (
+        await service.verify(principal, {
+          key: 'webhook',
+          message: 'body',
+          signature: `agora:sig1:${row.kid}:${'A'.repeat(64)}`,
+        })
+      ).valid,
+    ).toBe(false);
+  });
+});

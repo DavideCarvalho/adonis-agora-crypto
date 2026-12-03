@@ -16,17 +16,24 @@ import {
   cryptoScope,
   type DataKeyInput,
   type DataKeyResult,
+  type DecapsulateInput,
+  type DecapsulateResult,
   type DecryptInput,
   type DecryptResult,
   ENCRYPTION_KEY_TYPES,
+  type EncapsulateInput,
+  type EncapsulateResult,
   type EncryptInput,
   type EncryptResult,
   type ExportKeyResult,
   type HasKeyResult,
   type HmacInput,
   type HmacResult,
+  isCryptoKeyType,
+  isKemKeyType,
   isPqSigningKeyType,
   isValidKeyName,
+  KEM_KEY_TYPES,
   type KeyPolicyInput,
   type OffsetPage,
   type PublicJwk,
@@ -67,9 +74,12 @@ import {
   generateMaterial,
   type KeyMaterial,
   openMaterial,
+  publicJwkOf,
   sealMaterial,
   symmetricKeyOf,
 } from './material.js';
+import { buildKct, buildSig2, readKct, readSig2 } from './pq_wire.js';
+import { decapsulatePq, encapsulatePq, signPqAsync, verifyPqAsync } from './pqc.js';
 
 /** Who is asking: derived from a verified token, never from the request body. */
 export interface CryptoPrincipal {
@@ -204,6 +214,21 @@ function bytesOf(message: unknown, encoding: unknown): Buffer {
 
 function newAuditId(): string {
   return randomUUID();
+}
+
+/**
+ * Runs one native PQ primitive and normalizes its failures. The adapter throws `TypeError` for
+ * unreadable keys/bytes and Node throws for a bad ciphertext; neither may escape the service as an
+ * untyped 500, and a `CryptoError` raised inside keeps its code.
+ */
+async function pqCall<T>(operation: string, run: () => T | Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    if (error instanceof CryptoError) throw error;
+    const message = error instanceof Error ? error.message : String(error);
+    throw new CryptoError('invalid', `crypto: ${operation} failed (${message})`);
+  }
 }
 
 /**
@@ -555,14 +580,9 @@ export class CryptoService {
       name,
       this.#keysScope(principal, 'manage', name),
       async () => {
-        if (
-          !(
-            input.type === 'aes256-gcm' ||
-            input.type === 'x25519' ||
-            input.type === 'ed25519' ||
-            input.type === 'hmac-sha256'
-          )
-        ) {
+        // The core guard, so every PQ type is accepted without listing them here (the type set is
+        // the single source of truth, and a new one must not be rejected by an out-of-date branch).
+        if (!isCryptoKeyType(input.type)) {
           throw new CryptoError('invalid', `crypto: unknown key type "${input.type}"`);
         }
         const existing = await this.store.getKey(principal.partition, name);
@@ -1035,13 +1055,94 @@ export class CryptoService {
     );
   }
 
-  async rewrap(principal: CryptoPrincipal, input: RewrapInput): Promise<RewrapResult> {
+  /**
+   * Encapsulates to the latest version: a fresh KEM ciphertext plus the raw shared secret. The
+   * secret is never stored; the caller derives an AEAD key with HKDF.
+   */
+  async encapsulate(
+    principal: CryptoPrincipal,
+    input: EncapsulateInput,
+  ): Promise<EncapsulateResult> {
     this.#assertPartition(principal);
-    this.#ownPartitionOnly(principal, input, 'rewrap');
-    // Task 6 replaces this with real cross-key migration; today toKey would be silently ignored.
-    if (input?.toKey !== undefined) {
-      throw new CryptoError('unsupported', 'crypto: rewrap toKey is not supported yet');
-    }
+    const name = assertString(input?.key, 'key');
+    const context = assertContext(input.context);
+    return this.#perform(
+      principal,
+      'encapsulate',
+      name,
+      cryptoScope('encapsulate', name),
+      async () => {
+        const record = await this.#keyRecord(principal, name);
+        this.#assertType(record, KEM_KEY_TYPES, 'encapsulate');
+        const chosen = await this.#versionFor(record, undefined);
+        const material = await this.#material(record, chosen);
+        if (!('seed' in material) || !isKemKeyType(material.kind)) {
+          throw new CryptoError('unreadable', `crypto: "${name}" is not a ${record.type} key`);
+        }
+        const kind = material.kind;
+        const publicKey = material.publicKey;
+        const { ciphertext, sharedSecret } = await pqCall('encapsulation', () =>
+          encapsulatePq(kind, publicKey),
+        );
+        return {
+          result: {
+            key: name,
+            version: chosen.version,
+            ciphertext: buildKct(name, chosen.version, ciphertext),
+            sharedSecret,
+          },
+          version: chosen.version,
+        };
+      },
+      context !== undefined ? { context } : undefined,
+    );
+  }
+
+  /** Opens a `agora:kct1:` ciphertext with the version it names; retired versions are refused. */
+  async decapsulate(
+    principal: CryptoPrincipal,
+    input: DecapsulateInput,
+  ): Promise<DecapsulateResult> {
+    this.#assertPartition(principal);
+    const name = assertString(input?.key, 'key');
+    const context = assertContext(input.context);
+    return this.#perform(
+      principal,
+      'decapsulate',
+      name,
+      cryptoScope('decapsulate', name),
+      async () => {
+        const record = await this.#keyRecord(principal, name);
+        this.#assertType(record, KEM_KEY_TYPES, 'decapsulate');
+        const parsed = readKct(input.ciphertext);
+        // The envelope names its key: serving another key's ciphertext here would be an oracle.
+        if (!parsed || parsed.key !== name) {
+          throw new CryptoError('invalid', 'crypto: not an agora:kct1 ciphertext for this key');
+        }
+        const version = await this.#versionFor(record, parsed.version);
+        const material = await this.#material(record, version);
+        if (!('seed' in material) || !isKemKeyType(material.kind)) {
+          throw new CryptoError('unreadable', `crypto: "${name}" is not a ${record.type} key`);
+        }
+        const kind = material.kind;
+        const seed = material.seed;
+        const sharedSecret = await pqCall('decapsulation', () =>
+          decapsulatePq(kind, parsed.ciphertext, seed),
+        );
+        return {
+          result: {
+            key: name,
+            version: version.version,
+            sharedSecret,
+          },
+          version: version.version,
+        };
+      },
+      context !== undefined ? { context } : undefined,
+    );
+  }
+
+  async rewrap(principal: CryptoPrincipal, input: RewrapInput): Promise<RewrapResult> {
     const name = assertString(input?.key, 'key');
     const context = assertContext(input.context);
     return this.#perform(
@@ -1128,16 +1229,29 @@ export class CryptoService {
     return this.#perform(principal, 'sign', name, cryptoScope('sign', name), async () => {
       const record = await this.#keyRecord(principal, name);
       this.#assertType(record, SIGNING_KEY_TYPES, 'sign');
-      if (isPqSigningKeyType(record.type)) {
-        // PQ signing lands with the PQ verbs; an unwired verb is not a keyring problem.
-        throw new CryptoError(
-          'unsupported',
-          `crypto: signing with ${record.type} is not wired yet`,
-        );
-      }
       const bytes = bytesOf(input.message, input.encoding);
       const chosen = await this.#versionFor(record, undefined);
       const material = await this.#material(record, chosen);
+      if (isPqSigningKeyType(record.type)) {
+        if (!chosen.kid) {
+          throw new CryptoError('unreadable', `crypto: "${name}" has no kid on v${chosen.version}`);
+        }
+        if (!('seed' in material) || !isPqSigningKeyType(material.kind)) {
+          throw new CryptoError('unreadable', `crypto: "${name}" is not a ${record.type} key`);
+        }
+        const kind = material.kind;
+        const seed = material.seed;
+        // Threadpool: an SLH-DSA `s` signature takes seconds and must not freeze the event loop.
+        const signature = await pqCall('signature', () => signPqAsync(kind, seed, bytes));
+        return {
+          result: {
+            key: name,
+            kid: chosen.kid,
+            signature: buildSig2(name, chosen.version, signature),
+          },
+          version: chosen.version,
+        };
+      }
       if (material.kind !== 'ed25519') {
         throw new CryptoError('unreadable', `crypto: "${name}" is not an Ed25519 key`);
       }
@@ -1160,24 +1274,49 @@ export class CryptoService {
     return this.#perform(principal, 'verify', name, cryptoScope('verify', name), async () => {
       const record = await this.#keyRecord(principal, name);
       this.#assertType(record, SIGNING_KEY_TYPES, 'verify');
-      if (isPqSigningKeyType(record.type)) {
-        // PQ verification lands with the PQ verbs; a silent `valid: false` for a good signature is
-        // the worst possible answer, so the interim behavior is an explicit refusal.
-        throw new CryptoError(
-          'unsupported',
-          `crypto: verifying ${record.type} signatures is not wired yet`,
-        );
-      }
       const bytes = bytesOf(input.message, input.encoding);
+      if (isPqSigningKeyType(record.type)) {
+        const signature = assertString(input.signature, 'signature');
+        const parsed = readSig2(signature);
+        // A signature envelope names its key and version: serve exactly that record, never the
+        // latest, so rotating a key cannot make an older signature unverifiable.
+        if (parsed.key !== name) return { result: { key: name, valid: false } };
+        const version = await this.#versionFor(record, parsed.version);
+        // The public half is re-derived from the sealed seed; the column is not a trust anchor.
+        const material = await this.#material(record, version);
+        if (!('seed' in material)) {
+          throw new CryptoError('unreadable', `crypto: "${name}" is not a ${record.type} key`);
+        }
+        if (!isPqSigningKeyType(record.type)) {
+          throw new CryptoError('unreadable', `crypto: "${name}" is not a ${record.type} key`);
+        }
+        const publicKey = material.publicKey;
+        const type = record.type;
+        // Key construction happens before the threadpool call, so a corrupt public half rejects and
+        // never surfaces as `valid: false`, which must mean only "signature rejected".
+        const valid = await pqCall('verification', () =>
+          verifyPqAsync(type, publicKey, bytes, parsed.signature),
+        );
+        return { result: { key: name, valid } };
+      }
       const signature = assertString(input.signature, 'signature');
       const versions = await this.store.versions(record.partition, record.name);
       // Verification accepts every version's public key: rotation must not invalidate signatures
-      // made before it. Only OKP halves can reach the kit; a `PqPublicKey` is filtered out.
-      const keys = versions
-        .map((version) => version.publicKey)
-        .filter((key): key is PublicJwk => key !== undefined && key.kty === 'OKP');
-      // Verification accepts every version's public key: rotation must not invalidate signatures
-      // made before it.
+      // made before it. Each half is re-derived from that version's sealed private key rather than
+      // read from the unsealed OKP column, so a tampered row cannot make an attacker's signature
+      // verify. A version that will not open contributes nothing, exactly like a missing key did.
+      const keys: PublicJwk[] = [];
+      for (const version of versions) {
+        if (version.publicKey?.kty !== 'OKP') continue;
+        try {
+          const material = await this.#material(record, version);
+          if (material.kind === 'x25519' || material.kind === 'ed25519') {
+            keys.push(publicJwkOf(material.privateKey));
+          }
+        } catch {
+          // unreadable material: skip this version, do not fail the whole verification
+        }
+      }
       return {
         result: { key: name, valid: kitVerify(keys, bytes, signature) },
         bytes: bytes.length,
@@ -1339,6 +1478,24 @@ export class CryptoService {
     items: unknown,
   ): Promise<BatchResult<VerifyResult>> {
     return this.#runBatch(this.#batch<VerifyInput>(items), (item) => this.verify(principal, item));
+  }
+
+  async encapsulateBatch(
+    principal: CryptoPrincipal,
+    items: unknown,
+  ): Promise<BatchResult<EncapsulateResult>> {
+    return this.#runBatch(this.#batch<EncapsulateInput>(items), (item) =>
+      this.encapsulate(principal, item),
+    );
+  }
+
+  async decapsulateBatch(
+    principal: CryptoPrincipal,
+    items: unknown,
+  ): Promise<BatchResult<DecapsulateResult>> {
+    return this.#runBatch(this.#batch<DecapsulateInput>(items), (item) =>
+      this.decapsulate(principal, item),
+    );
   }
 
   /* ------------------------------------------------------------------------------------------ */
