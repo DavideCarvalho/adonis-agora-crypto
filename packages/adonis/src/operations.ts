@@ -5,8 +5,12 @@ import type {
   CryptoOverview,
   DataKeyInput,
   DataKeyResult,
+  DecapsulateInput,
+  DecapsulateResult,
   DecryptInput,
   DecryptResult,
+  EncapsulateInput,
+  EncapsulateResult,
   EncryptInput,
   EncryptResult,
   ExportKeyResult,
@@ -51,6 +55,8 @@ import { resolveTenantToken, type TenantTokenSource } from '@adonis-agora/crypto
 export interface CryptoOperations {
   encrypt(input: EncryptInput): Promise<EncryptResult>;
   decrypt(input: DecryptInput): Promise<DecryptResult>;
+  encapsulate(input: EncapsulateInput): Promise<EncapsulateResult>;
+  decapsulate(input: DecapsulateInput): Promise<DecapsulateResult>;
   /**
    * Whether `key` exists in this app's own partition: the same authorization as `decrypt` (an
    * app's own `console-*` keys need no grant), `false` when missing, never audited as an error.
@@ -63,6 +69,8 @@ export interface CryptoOperations {
   hmac(input: HmacInput): Promise<HmacResult>;
   encryptBatch(inputs: readonly EncryptInput[]): Promise<{ results: EncryptResult[] }>;
   decryptBatch(inputs: readonly DecryptInput[]): Promise<{ results: DecryptResult[] }>;
+  encapsulateBatch(inputs: readonly EncapsulateInput[]): Promise<{ results: EncapsulateResult[] }>;
+  decapsulateBatch(inputs: readonly DecapsulateInput[]): Promise<{ results: DecapsulateResult[] }>;
   signBatch(inputs: readonly SignInput[]): Promise<{ results: SignResult[] }>;
   verifyBatch(inputs: readonly VerifyInput[]): Promise<{ results: VerifyResult[] }>;
   listKeys(query?: OperationListQuery): Promise<OffsetPage<CryptoKeyView>>;
@@ -95,6 +103,8 @@ export function localOperations(
   return {
     encrypt: (input) => service.encrypt(principal, input),
     decrypt: (input) => service.decrypt(principal, input),
+    encapsulate: (input) => service.encapsulate(principal, input),
+    decapsulate: (input) => service.decapsulate(principal, input),
     hasKey: async (input) => (await service.hasKey(principal, input)).exists,
     rewrap: (input) => service.rewrap(principal, input),
     generateDataKey: (input) => service.generateDataKey(principal, input),
@@ -103,6 +113,8 @@ export function localOperations(
     hmac: (input) => service.hmac(principal, input),
     encryptBatch: (items) => service.encryptBatch(principal, items),
     decryptBatch: (items) => service.decryptBatch(principal, items),
+    encapsulateBatch: (items) => service.encapsulateBatch(principal, items),
+    decapsulateBatch: (items) => service.decapsulateBatch(principal, items),
     signBatch: (items) => service.signBatch(principal, items),
     verifyBatch: (items) => service.verifyBatch(principal, items),
     listKeys: (input) => service.listKeys(principal, query(input)),
@@ -129,6 +141,8 @@ export function localOperations(
 export function remoteOperations(client: {
   encrypt: CryptoOperations['encrypt'];
   decrypt: CryptoOperations['decrypt'];
+  encapsulate: CryptoOperations['encapsulate'];
+  decapsulate: CryptoOperations['decapsulate'];
   rewrap: CryptoOperations['rewrap'];
   generateDataKey: CryptoOperations['generateDataKey'];
   sign: CryptoOperations['sign'];
@@ -136,6 +150,8 @@ export function remoteOperations(client: {
   hmac: CryptoOperations['hmac'];
   encryptBatch: CryptoOperations['encryptBatch'];
   decryptBatch: CryptoOperations['decryptBatch'];
+  encapsulateBatch: CryptoOperations['encapsulateBatch'];
+  decapsulateBatch: CryptoOperations['decapsulateBatch'];
   signBatch: CryptoOperations['signBatch'];
   verifyBatch: CryptoOperations['verifyBatch'];
   listKeys: CryptoOperations['listKeys'];
@@ -159,6 +175,8 @@ export function remoteOperations(client: {
   return {
     encrypt: (input) => client.encrypt(input),
     decrypt: (input) => client.decrypt(input),
+    encapsulate: (input) => client.encapsulate(input),
+    decapsulate: (input) => client.decapsulate(input),
     rewrap: (input) => client.rewrap(input),
     generateDataKey: (input) => client.generateDataKey(input),
     sign: (input) => client.sign(input),
@@ -166,6 +184,8 @@ export function remoteOperations(client: {
     hmac: (input) => client.hmac(input),
     encryptBatch: (inputs) => client.encryptBatch(inputs),
     decryptBatch: (inputs) => client.decryptBatch(inputs),
+    encapsulateBatch: (inputs) => client.encapsulateBatch(inputs),
+    decapsulateBatch: (inputs) => client.decapsulateBatch(inputs),
     signBatch: (inputs) => client.signBatch(inputs),
     verifyBatch: (inputs) => client.verifyBatch(inputs),
     listKeys: (input) =>
@@ -226,6 +246,8 @@ export function transportOperations(
   return {
     encrypt: async (input) => assertSealedFor(input, await call<EncryptResult>('encrypt', input)),
     decrypt: (input) => call('decrypt', input),
+    encapsulate: (input) => call('encapsulate', input),
+    decapsulate: (input) => call('decapsulate', input),
     hasKey: async (input) =>
       (await call<{ exists?: boolean }>('keys.has', { key: input?.key }))?.exists === true,
     rewrap: (input) => call('rewrap', input),
@@ -235,6 +257,8 @@ export function transportOperations(
     hmac: (input) => call('hmac', input),
     encryptBatch: (items) => call('encrypt', { items, batch: true }),
     decryptBatch: (items) => call('decrypt', { items, batch: true }),
+    encapsulateBatch: (items) => call('encapsulate', { items, batch: true }),
+    decapsulateBatch: (items) => call('decapsulate', { items, batch: true }),
     signBatch: (items) => call('sign', { items, batch: true }),
     verifyBatch: (items) => call('verify', { items, batch: true }),
     listKeys: (input) => call('keys.list', input ?? {}),

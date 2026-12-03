@@ -32,6 +32,8 @@ interface RouterLike {
 const OPERATIONS = [
   'encrypt',
   'decrypt',
+  'encapsulate',
+  'decapsulate',
   'rewrap',
   'datakeys',
   'sign',
@@ -39,7 +41,7 @@ const OPERATIONS = [
   'hmac',
   'has-key',
 ] as const;
-const BATCHES = ['encrypt', 'decrypt', 'sign', 'verify'] as const;
+const BATCHES = ['encrypt', 'decrypt', 'encapsulate', 'decapsulate', 'sign', 'verify'] as const;
 
 export interface CryptoApiOptions {
   service: CryptoService;
@@ -64,7 +66,8 @@ function paramsOf(ctx: HttpContext): Record<string, string> {
 /**
  * The tenant-facing API, under `/_crypto/v1`:
  *
- * - operations: `encrypt`, `decrypt`, `rewrap`, `datakeys`, `sign`, `verify`, `hmac` (+ batch);
+ * - operations: `encrypt`, `decrypt`, `encapsulate`, `decapsulate`, `rewrap`, `datakeys`, `sign`,
+ *   `verify`, `hmac` (+ batch);
  * - keys: list, read, create, rotate, policy, delete, `public`, `jwks`, `export`;
  * - `audit`, `whoami`.
  *
@@ -248,6 +251,10 @@ export class CryptoApi {
           return ctx.response.json(await service.decrypt(principal, body as never));
         case 'has-key':
           return ctx.response.json(await service.hasKey(principal, body as never));
+        case 'encapsulate':
+          return ctx.response.json(await service.encapsulate(principal, body as never));
+        case 'decapsulate':
+          return ctx.response.json(await service.decapsulate(principal, body as never));
         case 'rewrap':
           return ctx.response.json(await service.rewrap(principal, body as never));
         case 'datakeys':
@@ -271,6 +278,10 @@ export class CryptoApi {
           return ctx.response.json(await service.encryptBatch(principal, items));
         case 'decrypt':
           return ctx.response.json(await service.decryptBatch(principal, items));
+        case 'encapsulate':
+          return ctx.response.json(await service.encapsulateBatch(principal, items));
+        case 'decapsulate':
+          return ctx.response.json(await service.decapsulateBatch(principal, items));
         case 'sign':
           return ctx.response.json(await service.signBatch(principal, items));
         case 'verify':

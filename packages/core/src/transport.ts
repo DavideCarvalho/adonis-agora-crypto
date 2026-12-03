@@ -15,6 +15,8 @@ export const TRANSPORT_MESSAGE_VERSION = 1;
 export const TRANSPORT_OPERATIONS = [
   'encrypt',
   'decrypt',
+  'encapsulate',
+  'decapsulate',
   'rewrap',
   'datakeys',
   'sign',
@@ -157,6 +159,8 @@ export function replyError(reply: TransportReplyMessage): CryptoError {
 export const TRANSPORT_HTTP_PATHS: Record<TransportOperation, string> = {
   encrypt: '/v1/encrypt',
   decrypt: '/v1/decrypt',
+  encapsulate: '/v1/encapsulate',
+  decapsulate: '/v1/decapsulate',
   rewrap: '/v1/rewrap',
   datakeys: '/v1/datakeys',
   sign: '/v1/sign',

@@ -19,7 +19,30 @@ import type { Key, KeyType } from '../client/crypto-client';
 import { useConsole } from './console-context';
 import { exactTime, relativeTime } from './format';
 
-const TYPES: KeyType[] = ['aes256-gcm', 'x25519', 'ed25519', 'hmac-sha256'];
+const TYPES: KeyType[] = [
+  'aes256-gcm',
+  'x25519',
+  'ed25519',
+  'hmac-sha256',
+  'ml-kem-512',
+  'ml-kem-768',
+  'ml-kem-1024',
+  'ml-dsa-44',
+  'ml-dsa-65',
+  'ml-dsa-87',
+  'slh-dsa-sha2-128f',
+  'slh-dsa-sha2-128s',
+  'slh-dsa-sha2-192f',
+  'slh-dsa-sha2-192s',
+  'slh-dsa-sha2-256f',
+  'slh-dsa-sha2-256s',
+  'slh-dsa-shake-128f',
+  'slh-dsa-shake-128s',
+  'slh-dsa-shake-192f',
+  'slh-dsa-shake-192s',
+  'slh-dsa-shake-256f',
+  'slh-dsa-shake-256s',
+];
 
 interface Form {
   name: string;

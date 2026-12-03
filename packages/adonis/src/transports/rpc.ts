@@ -34,6 +34,8 @@ export interface CryptoRpc {
 const OPERATIONS = new Set<string>([
   'encrypt',
   'decrypt',
+  'encapsulate',
+  'decapsulate',
   'rewrap',
   'datakeys',
   'sign',
@@ -104,19 +106,39 @@ export function createCryptoRpc(options: CryptoRpcOptions): CryptoRpc {
   const run = (principal: CryptoPrincipal, message: TransportCallMessage): Promise<unknown> => {
     const service = options.service;
     const input = (message.input ?? {}) as Record<string, unknown>;
+    // A batch call travels on the same operation name with `{ items, batch: true }`, so the
+    // transport carries the same six batchable operations the HTTP wire does.
+    const batch = input.batch === true;
+    const items = input.items;
     switch (message.operation as TransportOperation) {
       case 'encrypt':
-        return service.encrypt(principal, input as never);
+        return batch
+          ? service.encryptBatch(principal, items)
+          : service.encrypt(principal, input as never);
       case 'decrypt':
-        return service.decrypt(principal, input as never);
+        return batch
+          ? service.decryptBatch(principal, items)
+          : service.decrypt(principal, input as never);
+      case 'encapsulate':
+        return batch
+          ? service.encapsulateBatch(principal, items)
+          : service.encapsulate(principal, input as never);
+      case 'decapsulate':
+        return batch
+          ? service.decapsulateBatch(principal, items)
+          : service.decapsulate(principal, input as never);
       case 'rewrap':
         return service.rewrap(principal, input as never);
       case 'datakeys':
         return service.generateDataKey(principal, input as never);
       case 'sign':
-        return service.sign(principal, input as never);
+        return batch
+          ? service.signBatch(principal, items)
+          : service.sign(principal, input as never);
       case 'verify':
-        return service.verify(principal, input as never);
+        return batch
+          ? service.verifyBatch(principal, items)
+          : service.verify(principal, input as never);
       case 'hmac':
         return service.hmac(principal, input as never);
       case 'keys.list':

@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import {
+  CRYPTO_KEY_TYPES,
   CryptoError,
   type CryptoKeyType,
   type CryptoKeyView,
@@ -448,10 +449,12 @@ export class CryptoConsole {
       ...(federated.length > 0
         ? { federated: federated.map((id) => this.options.federated!.describe(id)) }
         : {}),
-      keyTypes: ['aes256-gcm', 'x25519', 'ed25519', 'hmac-sha256'],
+      keyTypes: CRYPTO_KEY_TYPES,
       capabilityLegend: [
         'crypto:encrypt:<key>',
         'crypto:decrypt:<key>',
+        'crypto:encapsulate:<key>',
+        'crypto:decapsulate:<key>',
         'crypto:rewrap:<key>',
         'crypto:datakey:<key>',
         'crypto:sign:<key>',
