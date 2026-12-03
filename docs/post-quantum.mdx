@@ -149,15 +149,31 @@ Migration runbook:
 2. Keep writing under the current key as usual — nothing changes yet.
 3. `rewrap` existing ciphertexts to the destination, in batches, at whatever rate your database
    tolerates. Each result is a new envelope bound to the destination; store it where the old value
-   was. **Only migrate rows you have stopped writing to.**
-4. Point the **read** path at the destination key name.
-5. Raise `minDecryptionVersion` on the old key once nothing reads it.
-6. Delete the old key **only if nothing still writes under it**. If your application still creates
-   rows, you cannot delete it: an ML-KEM destination cannot take over that job.
+   was, and record which key it now needs (the envelope's prefix tells you: `agora:ct1:` for the
+   source, `agora:kw1:` for a KEM destination).
+4. **Reads switch per row, not per table.** A `decrypt` names exactly one key and has no fallback, so
+   a mixed table cannot be read with one key name: a migrated row opens under the destination and
+   fails under the source, and a row written after the cutover is the reverse.
 
-After a rewrap, reads use the destination key name: `decrypt({ key: 'orders-pq', ciphertext })`.
-Reads under an ML-KEM key work fine — `rewrap` writes `agora:kw1`, which `decrypt` opens with that
-key. It is `encrypt` that a KEM key refuses, not `decrypt`.
+   ```ts
+   // The envelope itself says which key it belongs to.
+   const target = ciphertext.startsWith('agora:kw1:') ? 'orders-pk' : 'orders'
+   await crypto.decrypt({ key: target, ciphertext })
+   ```
+
+   If you would rather not branch on the prefix, add a column when you write the row. Either way,
+   do not point the whole read path at the destination while unmigrated or newly written rows still
+   exist.
+5. Raise `minDecryptionVersion` on the old key once no row needs it. This only works on a key with
+   an older version to retire: on a single-version key the setting is refused (`minDecryptionVersion
+   must be between 1 and 1`), so for the common one-version case, skip to step 6.
+6. Delete the old key **only if nothing still reads or writes under it**. A KEM destination cannot
+   take over writing new rows (see the warning above), so if your application still creates rows
+   under the source key, it stays.
+
+A single-version AES key that is your live write key is therefore a permanent key: you can move
+existing rows onto the KEM key, but you cannot delete the AES key, because it is the only thing that
+can `encrypt`. Plan for the KEM key to be an archive, not a replacement.
 
 ### Migrating envelope-encrypted payloads
 
@@ -301,12 +317,18 @@ magnitude and for the shape of the cost — not as a budget for your hardware.
 | SLH-DSA `-f` (fast signing) | 15–250 ms | 1–9 ms |
 | SLH-DSA `-s` (small signature) | 0.3–2.3 s | 1–5 ms |
 
-Key generation is cheaper than signing, but its tail is what ruins an event loop:
+Key generation is cheaper than signing, but its tail is what ruins an event loop (30 samples for the
+`s` sets, 60 for the rest, so the p95 is a real percentile rather than the maximum):
 
 | Family | p50 | p95 |
 | --- | --- | --- |
-| `ml-kem-*`, `ml-dsa-*`, `slh-dsa-*-f` | under 1 ms | under 20 ms |
-| `slh-dsa-*-s` | 50–450 ms | up to ~1.5 s |
+| `ml-kem-*`, `ml-dsa-*` | under 1 ms | under 3 ms |
+| `slh-dsa-*-f` | 0.5–7 ms | up to ~13 ms |
+| `slh-dsa-*-s` | 35–160 ms | up to ~400 ms |
+
+SLH-DSA `-f` is the surprise in that table: it signs fast, but generating one is milliseconds, not
+microseconds, and the `s` sets are slower still. On a loaded box these move by 2–4× between runs, so
+treat the whole column as a class of cost, not a number.
 
 What is reliable across every run, and what is not:
 
@@ -325,9 +347,9 @@ and rotate those keys out of band; the `f` sets, `ml-kem` and `ml-dsa` are cheap
 
 The server runs PQ sign and verify on the libuv threadpool, so a slow signature does not freeze the
 event loop — but it does occupy a thread for the duration, which is a real ceiling on how many SLH-DSA
-`-s` signatures one process can produce per second. The signing batch is capped at 10 for that reason;
-the code's budget is 1.6–2.6 s per signature, which is pessimistic on fast hardware and realistic on
-slow.
+`-s` signatures one process can produce per second. For that reason a *signing* batch is capped at 10
+items (`MAX_SIGN_BATCH`); that cap is the only limit the code enforces. The 1.6–2.6 s quoted in the
+source comments is an observed cost on slower machines, not a configured budget.
 
 Use `ml-dsa-65` for anything on a request path. Reserve SLH-DSA for material signed rarely — a
 firmware manifest, a root of trust — where its different hardness assumptions are worth the cost. If

@@ -116,4 +116,42 @@ describe('documented post-quantum contracts', () => {
     const result = await service.encapsulate(principal, { key: 'k' });
     expect(result.version).toBe(2);
   });
+
+  it('the migration runbook works: a mixed table reads per row, not per key name', async () => {
+    // docs/post-quantum.mdx step 4: "Reads switch per row, not per table." A decrypt names one key
+    // and has no fallback, so pointing the whole read path at the destination breaks the rows that
+    // were written after the cutover. This pins the rule the page teaches instead.
+    const { service, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'orders', type: 'aes256-gcm' });
+    await service.createKey(principal, { name: 'orders-pk', type: 'ml-kem-768' });
+
+    const before = await service.encrypt(principal, { key: 'orders', plaintext: 'before' });
+    const moved = await service.rewrap(principal, {
+      key: 'orders',
+      toKey: 'orders-pk',
+      ciphertext: before.ciphertext,
+    });
+    const after = await service.encrypt(principal, { key: 'orders', plaintext: 'after' });
+
+    // The naive reading of step 4 loses the fresh rows; assert that, so the doc cannot drift back.
+    await expect(
+      service.decrypt(principal, { key: 'orders-pk', ciphertext: after.ciphertext }),
+    ).rejects.toMatchObject({ code: 'invalid' });
+
+    const read = async (ciphertext: string) => {
+      const target = ciphertext.startsWith('agora:kw1:') ? 'orders-pk' : 'orders';
+      return (await service.decrypt(principal, { key: target, ciphertext })).plaintext;
+    };
+    expect(await read(before.ciphertext)).toBe('before');
+    expect(await read(moved.ciphertext)).toBe('before');
+    expect(await read(after.ciphertext)).toBe('after');
+  });
+
+  it('minDecryptionVersion cannot retire the only version, which the runbook says', async () => {
+    const { service, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'single', type: 'aes256-gcm' });
+    await expect(
+      service.updateKeyPolicy(principal, 'single', { minDecryptionVersion: 2 }),
+    ).rejects.toMatchObject({ code: 'invalid' });
+  });
 });

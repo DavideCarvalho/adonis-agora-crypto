@@ -131,16 +131,19 @@ base64url HMAC-SHA256 with the latest version of an `hmac-sha256` key.
 const published = await crypto.keys.publicKey('inbox')   // X25519: seal to it
 ```
 
-`publicKey` returns a union: an `x25519`/`ed25519` key answers `{ key, type, kid, jwk, jwks }` — the
-single JWK and every version as a JWKS — while a post-quantum key answers
-`{ key, type, kid, publicKey }` with raw base64url bytes. Narrow with `'jwk' in published` /
-`'publicKey' in published`.
+`publicKey` returns a union: an `x25519`/`ed25519` key answers `{ key, type, kid, jwk, jwks }`, a
+post-quantum key answers `{ key, type, kid, publicKey }` with raw base64url bytes. Narrow with
+`'jwk' in published` / `'publicKey' in published`.
 
-The package does not re-export the crypto kit's `sealTo`: it lives in the kit copy each app already
-has (`#lib/crypto-kit/index.js` in a generated app), so a caller seals with the JWK it was given:
+`jwk` and `jwks` here both describe the **current** version — `jwks` is a one-key set, not the whole
+history. For every version as a JWKS (so a rotation does not break a caller), use the
+`GET /_crypto/v1/keys/<name>/jwks` route; see [Sharing](/docs/crypto/sharing).
+
+The package does not re-export the crypto kit's `sealTo`: it lives in the app's own verbatim copy of
+the kit, so a caller seals with the JWK it was given:
 
 ```ts
-import { sealTo } from '#lib/crypto-kit/index.js'
+import { sealTo } from './crypto-kit/index.js' // the app's copy of the kit
 
 if ('jwk' in published) {
   const sealed = sealTo(published.jwk, 'only the server opens this')

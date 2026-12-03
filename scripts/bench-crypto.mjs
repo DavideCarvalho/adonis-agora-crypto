@@ -214,29 +214,36 @@ for (const type of ['ml-kem-512', 'ml-kem-768', 'ml-kem-1024']) {
   kemRows.push({ type, encapsulateMs: median(encaps), decapsulateMs: median(decaps) });
 }
 const keygenRows = [];
+// Every SLH-DSA type contains "-s" (inside "slh-dsa"), so the slow-set test has to look at the
+// parameter suffix. The small sets are rare and expensive, the fast ones cheap, hence the counts.
+const SLOW_SETS = /-s$/;
 for (const type of [
   'ml-kem-768',
   'ml-dsa-65',
   'slh-dsa-sha2-128f',
+  'slh-dsa-sha2-192f',
+  'slh-dsa-sha2-256f',
+  'slh-dsa-shake-128f',
+  'slh-dsa-shake-192f',
+  'slh-dsa-shake-256f',
   'slh-dsa-sha2-128s',
+  'slh-dsa-sha2-192s',
+  'slh-dsa-sha2-256s',
   'slh-dsa-shake-128s',
   'slh-dsa-shake-192s',
   'slh-dsa-shake-256s',
 ]) {
   const samples = [];
-  const runs = type.includes('-s') ? 20 : 40;
+  const runs = SLOW_SETS.test(type) ? 30 : 60;
   for (let index = 0; index < runs; index += 1) {
     const at = performance.now();
     pq.generatePqKeyPair(type);
     samples.push(performance.now() - at);
   }
   samples.sort((a, b) => a - b);
-  keygenRows.push({
-    type,
-    p50: samples[Math.floor(samples.length * 0.5)],
-    p95: samples[Math.floor(samples.length * 0.95)],
-    max: samples.at(-1),
-  });
+  // At 20 samples `floor(20 * 0.95)` is the last index, which reports the maximum as the p95.
+  const at = (p) => samples[Math.min(samples.length - 1, Math.floor(p * samples.length))];
+  keygenRows.push({ type, p50: at(0.5), p95: at(0.95), max: samples.at(-1) });
 }
 
 // 4. Does the event loop stay free while the work runs?
