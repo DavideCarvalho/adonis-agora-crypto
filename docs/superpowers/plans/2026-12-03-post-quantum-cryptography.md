@@ -29,6 +29,12 @@
 
 Conventions to preserve: vitest with `describe`/`it`, explicit imports from `vitest`; tests under `packages/<pkg>/test/**/*.spec.ts`; `memoryCrypto({ now })` from `src/testing/index.ts`; `pnpm --filter <pkg> test` from the repo root.
 
+**Cross-task risks to carry forward (from Task 2 review):**
+- The native adapter is synchronous. SLH-DSA `s` variants take 1.5–2 s per sign/keygen. Tasks 5–7 must avoid stalling the Node event loop (async/threadpool execution or worker threads plus size/rate limits) when exposing these verbs over HTTP/RPC.
+- The adapter throws `TypeError` for wrong types, bad keys and non-canonical base64url; the service must map those to `CryptoError` codes (`invalid`/`unreadable`). `verifyPq() === false` means only "signature rejected".
+- All wire producers/consumers (Tasks 3, 8) must emit and accept canonical base64url only; `pqc.ts` rejects non-canonical input.
+- Validate 32-byte shared secrets and positive-integer versions at the service boundary before deriving AEAD keys.
+
 ---
 
 ### Task 1: Core vocabulary and wire contracts
