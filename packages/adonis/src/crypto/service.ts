@@ -963,9 +963,10 @@ export class CryptoService {
   }
 
   /**
-   * Seals a plaintext under one version's material. The single place that knows every envelope:
-   * `agora:pk1` for X25519, `agora:ct1` for AES-256-GCM, `agora:kw1` for a KEM key. Everything that
-   * writes ciphertext goes through here, so `encrypt` and `rewrap` cannot drift apart.
+   * Seals a plaintext under one version's material. The single place that knows the payload
+   * envelopes: `agora:pk1` for X25519, `agora:ct1` for AES-256-GCM, `agora:kw1` for a KEM key.
+   * `encrypt` and `rewrap` both go through here so they cannot drift; `generateDataKey` deliberately
+   * does not, because it wraps a raw data key under one AES key with no key-type switch.
    */
   async #seal(
     name: string,
@@ -1241,8 +1242,16 @@ export class CryptoService {
     this.#assertPartition(principal);
     const name = assertString(input?.key, 'key');
     const to = input?.toKey === undefined ? undefined : assertString(input.toKey, 'toKey');
+    const fromAad = assertAad(input.aad);
+    // The destination aad defaults to the source one, so a plain migration keeps the binding. `toAad`
+    // exists because rebinding (or dropping the binding) is a legitimate migration need.
+    const toAad = input.toAad === undefined ? fromAad : assertAad(input.toAad);
     const context = assertContext(input.context);
     const destination = to ?? name;
+    if (to === name) {
+      // A "migration" whose destination is the source is almost always a config mistake.
+      throw new CryptoError('invalid', `crypto: toKey is the same as key ("${name}")`);
+    }
     // Migration needs to read the source and write the destination, so both sides are required.
     const required = Array.from(
       new Set([
@@ -1268,7 +1277,8 @@ export class CryptoService {
           latest,
           material,
           opened.plaintext,
-          assertAad(input.aad),
+          // `''` means "bind to nothing", which `assertAad` turns into `undefined`.
+          toAad === '' ? undefined : toAad,
         );
         // The plaintext existed in memory for the length of this call and is never returned.
         return {

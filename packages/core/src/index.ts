@@ -402,7 +402,16 @@ export interface RewrapInput {
   ciphertext: string;
   /** Re-encrypt to a different (possibly PQ) key instead of the same key's latest version. */
   toKey?: string;
+  /**
+   * The aad the *source* ciphertext was sealed with; a mismatch fails the call. When `toKey` is
+   * set, the destination is bound to the same value unless `toAad` overrides it.
+   */
   aad?: string;
+  /**
+   * Only with `toKey`: bind the migrated ciphertext to this aad instead of {@link aad}. Pass `''`
+   * to migrate an aad-bound payload to one no `aad` opens.
+   */
+  toAad?: string;
   /** Same as {@link DecryptInput.context}: recorded in the audit trail, never a secret. */
   context?: string;
 }

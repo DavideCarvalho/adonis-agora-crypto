@@ -403,6 +403,10 @@ describe('rewrap migration', () => {
     expect(
       await service.rewrap(principal, { key: 'a', ciphertext: wrapped.ciphertext }),
     ).toMatchObject({ key: 'a', version: 1 });
+    // Naming the source as the destination is a config mistake, not a silent no-op migration.
+    await expect(
+      service.rewrap(principal, { key: 'a', ciphertext: wrapped.ciphertext, toKey: 'a' }),
+    ).rejects.toMatchObject({ code: 'invalid' });
   });
 });
 
