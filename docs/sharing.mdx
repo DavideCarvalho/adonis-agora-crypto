@@ -137,6 +137,32 @@ emitter.emit(
   had seen the open (it cannot: recipient-held is opened on the device) — and calls
   `tenant.onSealedOpen(event)` with the same payload.
 
+## Post-quantum sharing
+
+The same flow works with a PQ recipient. The server holds an `ml-kem` key's public half instead of
+an X25519 JWK, and the browser seals with `agora:pk2:`:
+
+```sh
+node ace crypto:keys:create doctor-42-pq --type ml-kem-768
+```
+
+```ts
+import { publicPqKey, sealPqTo } from '@adonis-agora/crypto-react'
+
+const sealed = sealPqTo(publicPqKey(pair), payload, { aad: `grant:${grant.id}` })
+```
+
+Two differences from the X25519 flow:
+
+- **The public half is raw base64url**, not a JWK: `{ kty: 'AKP', alg, x, kid }`. It is not in the
+  JWKS; `jwks` stays classical-only.
+- **The device must hold the PQ private key**, and a browser-generated ML-KEM pair cannot be imported
+  by the server (noble does not expose the seed). If the server must also hold the key — a support
+  flow — create it on the server and import it into the browser with `pqKeyPairFromSeed`.
+
+A share sealed to an ML-KEM key opens only on the device that holds the matching private key, exactly
+like `agora:pk1`. See [Post-quantum](/docs/crypto/post-quantum#browser).
+
 ## Why not just a shared symmetric key?
 
 A symmetric share means the server, every backup and every admin can open it, and revoking means

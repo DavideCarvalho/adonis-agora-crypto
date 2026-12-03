@@ -98,6 +98,8 @@ used by an automation (`actor: 'agent:7'`).
 | --- | --- |
 | `crypto:encrypt:<key>` | `encrypt` on that key |
 | `crypto:decrypt:<key>` | `decrypt` on that key |
+| `crypto:encapsulate:<key>` | `encapsulate` on an ML-KEM key |
+| `crypto:decapsulate:<key>` | `decapsulate` on an ML-KEM key |
 | `crypto:rewrap:<key>` | `rewrap` (also needs `encrypt` and `decrypt` on it) |
 | `crypto:datakey:<key>` | `generateDataKey` (also needs `encrypt`/`decrypt`) |
 | `crypto:sign:<key>` | `sign` |
@@ -115,6 +117,11 @@ used by an automation (`actor: 'agent:7'`).
 | `crypto:*` | everything |
 | `crypto:encrypt:*` | `encrypt` on every key |
 | `crypto:*:media` | every operation on `media` |
+
+A cross-key `rewrap({ toKey })` needs the four capabilities across two keys: `rewrap` and `decrypt` on
+the source, `rewrap` and `encrypt` on the destination. It does **not** grant `decrypt` on the
+destination — writing into a key you cannot read is exactly what `encrypt` means, and the plaintext
+was already readable through the source.
 
 Nothing is implied: `crypto:encrypt:media` cannot decrypt, and `crypto:keys:read` grants no
 operation. In the key-name segment, a prefix ending in `*` matches key names starting with it:

@@ -26,6 +26,23 @@ change that touches the hot paths, and on the machine class you deploy to.
 - **An in-process HTTP hop costs more than the cipher**: ~0.4–0.6 ms p50 through `/_crypto/v1` with a
   memory store. A remote hop adds the network on top; batch when a loop would make one call per row.
 
+## Post-quantum is a different order of cost
+
+PQ operations are not microsecond-scale like AES. Signing dominates, and SLH-DSA `s` sets are the
+extreme case: **288 ms to 1.3 s per signature**, versus ~1 ms for ML-DSA. All measured here.
+
+| Type | Sign | Verify |
+| --- | --- | --- |
+| `ml-dsa-65` | 1.2 ms | 0.2 ms |
+| `slh-dsa-sha2-128f` | 28 ms | 4 ms |
+| `slh-dsa-sha2-128s` | 288 ms | 0.9 ms |
+| `slh-dsa-shake-192s` | 1324 ms | 1.1 ms |
+
+KEM encapsulation/decapsulation is cheap (sub-millisecond for ML-KEM). PQ sign and verify run on the
+libuv threadpool, so a slow signature does not block the event loop — but it holds a thread, which
+caps throughput. Use `ml-dsa-65` on request paths and reserve SLH-DSA for rarely-signed, long-lived
+material. The full table is in [Post-quantum](/docs/crypto/post-quantum#cost).
+
 ## Measured (Node 24.22.2, this repo, one vCPU)
 
 | Path | 128 B | 4 KiB | 64 KiB | 1 MiB |

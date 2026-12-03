@@ -1,0 +1,258 @@
+---
+title: Post-quantum cryptography
+description: 18 NIST post-quantum key types, KEM operations, PQ signatures, browser support and migrating existing ciphertext.
+icon: Atom
+---
+
+`@adonis-agora/crypto` supports the 18 NIST-standardized post-quantum key types. They are ordinary
+keys: same versions, same rotation, same audit trail, same capabilities. What changes is the
+algorithm and, for KEM keys, a new pair of operations.
+
+## Types
+
+| Family | Types | What it does |
+| --- | --- | --- |
+| ML-KEM (FIPS 203) | `ml-kem-512`, `ml-kem-768`, `ml-kem-1024` | `encapsulate` / `decapsulate`, and `rewrap` targets |
+| ML-DSA (FIPS 204) | `ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87` | `sign` / `verify` |
+| SLH-DSA (FIPS 205) | `slh-dsa-sha2-*` and `slh-dsa-shake-*`, 128/192/256 × f/s | `sign` / `verify` |
+
+Pick `ml-kem-768` for key exchange and `ml-dsa-65` for signatures unless you have a reason: they are
+the middle parameter sets, the usual default. SLH-DSA is hash-based and rests on different
+assumptions, at a cost — see [Cost](#cost).
+
+```sh
+node ace crypto:keys:create orders-pq --type ml-kem-768
+node ace crypto:keys:create webhooks-pq --type ml-dsa-65
+```
+
+## KEM: encapsulate / decapsulate
+
+A KEM does not encrypt a message. It produces a **shared secret** and a ciphertext that only the
+key holder can turn back into that secret. You encrypt with the secret yourself (or let `rewrap`
+do it).
+
+```ts
+const { ciphertext, sharedSecret } = await crypto.encapsulate({ key: 'orders-pq' })
+
+const { sharedSecret: recovered } = await crypto.decapsulate({
+  key: 'orders-pq',
+  ciphertext,
+})
+// sharedSecret === recovered
+```
+
+`encapsulate` is stateless: the secret is returned to the caller and never stored. The ciphertext
+is `agora:kct1:<key>:<version>:<base64url>`, and its version selects the key version, so a rotated
+key still opens what the old version produced.
+
+:::warning[A raw KEM secret is not a key]
+
+Do not feed `sharedSecret` to AES directly. Derive a key with HKDF-SHA256 and bind the context:
+key name, version and algorithm. `rewrap` and `agora:kw1` payloads do exactly that; if you are
+using the secret yourself, do the same.
+
+:::
+
+Two properties are easy to get wrong:
+
+- **`agora:kct1` is not authenticated.** The ciphertext bytes carry no binding to a key or version,
+  so anyone can send you one. ML-KEM has *implicit rejection*: a ciphertext made for another key
+  decapsulates to a **different secret**, with no error. A successful `decapsulate` therefore proves
+  nothing about who sent it. Use `rewrap` (which writes `agora:kw1`, AAD-bound and versioned) when
+  the provenance matters.
+- **KEM keys do not `encrypt`.** `encrypt` refuses an ML-KEM key; the verb that wraps a payload
+  under one is `rewrap({ toKey })`.
+
+## PQ signatures
+
+`sign` and `verify` take PQ keys with no new verbs:
+
+```ts
+const { signature } = await crypto.sign({ key: 'webhooks-pq', message: body })
+const { valid } = await crypto.verify({ key: 'webhooks-pq', message: body, signature })
+```
+
+A PQ signature is `agora:sig2:<key>:<version>:<base64url>` — the version is in the envelope, which
+matters because SLH-DSA signatures reach ~50 KB and verifying against every version would multiply
+an already expensive check.
+
+ML-DSA and SLH-DSA are **hedged**: signing the same message twice produces different bytes. Both
+verify against the same public key; do not deduplicate or compare signatures for equality.
+
+`verify` answers only "is this signature valid for this key". A version retired with
+`minDecryptionVersion` still verifies — a decryption floor must not invalidate signatures.
+
+## Public halves
+
+A PQ public half is **raw base64url bytes**, not a JWK: there is no `crv`, and no JWKS form. The
+published shape is `{ kty: 'AKP', alg, x, kid }`, where `x` is the raw public key and `kid` is
+`pq1:` followed by the SHA-256 of those bytes. `jwks()` stays classical-only.
+
+```ts
+const { type, kid, publicKey } = await crypto.keys.publicKey('orders-pq')
+// type: 'ml-kem-768', kid: 'pq1:…', publicKey: '<base64url raw bytes>'
+```
+
+The stored/published shape — what `listKeys`/`getKey` expose per version, and what the browser's
+`publicPqKey()` returns — is `{ kty: 'AKP', alg, x, kid }`, where `x` is the same raw bytes.
+
+**Never trust a stored public half.** The server derives the half from the sealed private material
+and compares it on every read. A database column that was swapped surfaces as `unreadable`, not as a
+silent encapsulation to whoever wrote the row.
+
+## Migrating existing data
+
+The app owns the cutover; the library makes the move a single call. `rewrap({ toKey })` opens a
+ciphertext under the source key and re-seals it under the destination's latest version, without
+returning the plaintext:
+
+```ts
+// classical -> PQ
+const { ciphertext } = await crypto.rewrap({
+  key: 'orders',       // the source
+  toKey: 'orders-pq',  // the destination
+  ciphertext: old,
+})
+
+// PQ -> PQ, and PQ -> classical, work the same way
+```
+
+Migration runbook:
+
+1. Create the destination key.
+2. Dual-write in the app (seal new rows under the destination).
+3. `rewrap` existing ciphertexts, in batches, at whatever rate your database tolerates.
+4. Raise `minDecryptionVersion` on the old key once nothing needs it.
+5. Delete the old key.
+
+Capabilities: a cross-key rewrap needs `crypto:rewrap` and `crypto:decrypt` on the source and
+`crypto:rewrap` and `crypto:encrypt` on the destination. It does **not** grant `decrypt` on the
+destination — writing into a key you cannot read is normal (that is what `encrypt` means).
+
+### AAD across a migration
+
+`aad` is the binding of the **source** ciphertext; a mismatch fails the call. The destination is
+bound to the same value by default, which is what you want when the data keeps its place:
+
+```ts
+// keep the same binding
+await crypto.rewrap({ key: 'orders', toKey: 'orders-pq', ciphertext: old, aad: 'row-42' })
+
+// rebind to a new place
+await crypto.rewrap({
+  key: 'orders', toKey: 'orders-pq', ciphertext: old,
+  aad: 'row-42', toAad: 'order:99',
+})
+
+// drop the binding entirely
+await crypto.rewrap({ key: 'orders', toKey: 'orders-pq', ciphertext: old, aad: 'row-42', toAad: null })
+```
+
+`null` means "no aad"; `''` is a real (empty) aad, a different thing. Pass `null`, not `''`.
+
+The audit row keeps `key` as the source and records `metadata.toKey` and `metadata.toVersion`: the
+destination's version does not belong to the source key, so it is not put in the row's `version`.
+
+## Browser
+
+`@adonis-agora/crypto-react` supports PQ keys in the browser via `@noble/post-quantum`. The
+primitives match the server's, so a browser-sealed value opens on the server and vice versa.
+
+```ts
+import {
+  generatePqKeyPairPq,
+  publicPqKey,
+  sealPqTo,
+  openPqWith,
+  pqKeyPairFromSeed,
+} from '@adonis-agora/crypto-react'
+
+const pair = generatePqKeyPairPq('ml-kem-768')   // the device holds this
+const published = publicPqKey(pair)              // { kty: 'AKP', alg, x, kid }
+
+const sealed = sealPqTo(published, 'laudo do paciente', { aad: 'grant:7' })
+openPqWith(pair, sealed, { aad: 'grant:7' })     // 'laudo do paciente'
+```
+
+`agora:pk2:<kid>:<kem ct>:<iv>:<tag>:<body>` is ML-KEM + HKDF-SHA256 + AES-256-GCM, the PQ
+counterpart of `agora:pk1`. `pk1` and X25519 are untouched and byte-compatible.
+
+Four things worth knowing:
+
+- **The kid is not yours to set.** `generatePqKeyPairPq` and `pqKeyPairFromSeed` take no kid: it is
+  always the SHA-256 of the public half, unprefixed inside `agora:pk2:` and `pq1:`-prefixed when
+  published. Sealing cross-checks it, so a record whose kid and half disagree is refused rather than
+  producing a ciphertext nobody can open.
+- **`publicPqKey` returns the server's wire shape** (`kty: 'AKP'`), so it can be stored as a
+  `StoredPublicKey` and handed straight back to `sealPqTo`.
+- **Base64url is strict on both sides.** Only the url-safe alphabet, unpadded, canonical. Padded
+  values, `+`/`/` and non-canonical trailing bits are rejected by browser and server alike.
+- **`verify` throws for a broken key or unknown algorithm** and answers `false` only for a rejected
+  signature, matching the server. Do not treat a thrown error as "invalid signature".
+
+### Importing server material in the browser
+
+`pqKeyPairFromSeed(alg, seed)` rebuilds a browser pair from what the server exported: `raw-seed` for
+ML-KEM/ML-DSA, the expanded private key for SLH-DSA. It derives the public half from the private
+material and never trusts a supplied one.
+
+:::danger[Key material is labelled, not sniffed]
+
+Only the length is checked, and that cannot catch every mix-up:
+
+- A blob of a length the target rejects (e.g. a 32-byte ML-DSA seed as an ML-KEM seed) is refused.
+- **Another family's material of the same length is accepted** and yields a different, working key —
+  an SLH-128 expanded key is 64 bytes, exactly like an ML-KEM seed.
+- **Arbitrary bytes as an SLH-DSA key** give a pair that signs but can never verify, because an
+  SLH-DSA private key embeds its public half in its trailing bytes.
+
+Always store the algorithm beside the material. Never infer it from the bytes.
+
+:::
+
+A browser-generated ML-KEM or ML-DSA pair cannot be imported by the server: noble does not expose
+the seed. That is fine when the device holds the key (the server encapsulates to it and verifies its
+signatures). When the server must hold it, create the key on the server and import it into the
+browser with `pqKeyPairFromSeed`.
+
+## Cost
+
+SLH-DSA signing is the slow path, and the `s` sets are dramatically slower than the `f` sets.
+Measured here (Node 24.22.2, one vCPU, median of three, after a warm-up):
+
+| Type | Sign | Verify |
+| --- | --- | --- |
+| `ml-dsa-44` | 0.7 ms | 0.3 ms |
+| `ml-dsa-65` | 1.2 ms | 0.2 ms |
+| `ml-dsa-87` | 4.5 ms | 0.3 ms |
+| `slh-dsa-sha2-128f` | 28 ms | 4 ms |
+| `slh-dsa-sha2-192f` | 21 ms | 1 ms |
+| `slh-dsa-sha2-256f` | 46 ms | 1 ms |
+| `slh-dsa-shake-128f` | 34 ms | 2 ms |
+| `slh-dsa-shake-192f` | 54 ms | 3 ms |
+| `slh-dsa-shake-256f` | 108 ms | 3 ms |
+| `slh-dsa-sha2-128s` | 288 ms | 0.9 ms |
+| `slh-dsa-sha2-192s` | 513 ms | 0.6 ms |
+| `slh-dsa-sha2-256s` | 478 ms | 0.8 ms |
+| `slh-dsa-shake-128s` | 1022 ms | 1.1 ms |
+| `slh-dsa-shake-192s` | 1324 ms | 1.1 ms |
+| `slh-dsa-shake-256s` | 1122 ms | 1.7 ms |
+
+Key generation is far cheaper in every case (under 150 ms p95, worst outlier ~530 ms), but not free
+at ~150 ms for the slowest SLH-DSA sets, so creating a key is still an operation, not a no-op.
+
+The server runs PQ sign and verify on the libuv threadpool, so a slow signature does not freeze the
+event loop — but it does occupy a thread for up to ~1.3 s, which is a real ceiling on how many SLH-DSA
+`-s` signatures one process can produce per second.
+
+Use `ml-dsa-65` for anything on a request path: it is ~1 ms. Reserve SLH-DSA for long-lived
+material signed rarely — a firmware manifest, a root of trust — where its different hardness
+assumptions are worth the cost. If you want hash-based signatures on a request path, prefer an `f`
+parameter set (tens of milliseconds) over an `s` set (hundreds of milliseconds to over a second).
+
+## See also
+
+- [Keys](/docs/crypto/keys) — types, versions, rotation and the decryption floor.
+- [Operations](/docs/crypto/operations) — the verbs and their wire formats.
+- [React](/docs/crypto/react) — browser keys and envelopes.
+- [Performance](/docs/crypto/performance) — the full benchmark table.
