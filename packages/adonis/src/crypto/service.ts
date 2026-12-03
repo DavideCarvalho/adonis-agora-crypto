@@ -307,7 +307,12 @@ export class CryptoService {
     operation: CryptoAuditOperation | null,
     key: string | undefined,
     required: string | readonly string[],
-    run: () => Promise<{ result: T; version?: number; bytes?: number }>,
+    run: () => Promise<{
+      result: T;
+      version?: number;
+      bytes?: number;
+      metadata?: Record<string, string | number | boolean> | undefined;
+    }>,
     metadata?: Record<string, string | number | boolean>,
   ): Promise<T> {
     const event = operation === null ? undefined : cryptoEventFor(operation);
@@ -366,14 +371,17 @@ export class CryptoService {
       );
     };
     try {
-      const { result, version, bytes } = await run();
+      const { result, version, bytes, metadata: runMetadata } = await run();
+      // The operation may learn facts worth auditing only after it runs (e.g. the destination
+      // version of a cross-key rewrap), so it can extend the caller's metadata.
+      const merged = runMetadata === undefined ? metadata : { ...(metadata ?? {}), ...runMetadata };
       if (operation !== null) {
         await this.#audit(principal, {
           operation,
           key,
           version,
           result: 'ok',
-          ...(metadata !== undefined ? { metadata } : {}),
+          ...(merged !== undefined ? { metadata: merged } : {}),
         });
       }
       report({
@@ -1244,7 +1252,8 @@ export class CryptoService {
     const to = input?.toKey === undefined ? undefined : assertString(input.toKey, 'toKey');
     const fromAad = assertAad(input.aad);
     // The destination aad defaults to the source one, so a plain migration keeps the binding. `toAad`
-    // exists because rebinding (or dropping the binding) is a legitimate migration need.
+    // exists because rebinding (or dropping the binding) is a legitimate migration need; `null` is
+    // the "no aad" signal, since '' is a real aad that must stay distinguishable from absent.
     const toAad = input.toAad === undefined ? fromAad : assertAad(input.toAad);
     const context = assertContext(input.context);
     const destination = to ?? name;
@@ -1277,13 +1286,16 @@ export class CryptoService {
           latest,
           material,
           opened.plaintext,
-          // `''` means "bind to nothing", which `assertAad` turns into `undefined`.
-          toAad === '' ? undefined : toAad,
+          toAad,
         );
         // The plaintext existed in memory for the length of this call and is never returned.
+        // The audit row's `key` is the source, so a cross-key row must not claim the destination's
+        // version belongs to it: that version goes into metadata instead.
+        const sameKey = destination === name;
         return {
           result: { key: destination, version: latest.version, ciphertext },
-          version: latest.version,
+          ...(sameKey ? { version: latest.version } : {}),
+          ...(sameKey ? {} : { metadata: { toVersion: latest.version } }),
         };
       },
       {

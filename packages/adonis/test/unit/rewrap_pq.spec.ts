@@ -107,19 +107,45 @@ describe('rewrap across keys and algorithms', () => {
       service.decrypt(principal, { key: 'pq', ciphertext: rebound.ciphertext, aad: 'row-1' }),
     ).rejects.toMatchObject({ code: 'invalid' });
 
-    // Drop the binding entirely: opens with no aad, refuses any aad.
+    // Drop the binding entirely with null: opens with no aad, refuses any aad.
     const unbound = await service.rewrap(principal, {
       key: 'legacy',
       toKey: 'pq',
       ciphertext: bound.ciphertext,
       aad: 'row-1',
-      toAad: '',
+      toAad: null,
     });
     expect(
       (await service.decrypt(principal, { key: 'pq', ciphertext: unbound.ciphertext })).plaintext,
     ).toBe('card 4242');
     await expect(
       service.decrypt(principal, { key: 'pq', ciphertext: unbound.ciphertext, aad: 'row-1' }),
+    ).rejects.toMatchObject({ code: 'invalid' });
+  });
+
+  it('treats an empty-string aad as a real binding, not as "no aad"', async () => {
+    const { service, principal } = memoryCrypto();
+    await service.createKey(principal, { name: 'orders', type: 'aes256-gcm' });
+    // '' is a legitimate aad value and must stay distinguishable from an absent one.
+    const sealed = await service.encrypt(principal, { key: 'orders', plaintext: 'x', aad: '' });
+    await service.rotateKey(principal, 'orders');
+    const rewrapped = await service.rewrap(principal, {
+      key: 'orders',
+      ciphertext: sealed.ciphertext,
+      aad: '',
+    });
+    expect(
+      (
+        await service.decrypt(principal, {
+          key: 'orders',
+          ciphertext: rewrapped.ciphertext,
+          aad: '',
+        })
+      ).plaintext,
+    ).toBe('x');
+    // The binding was preserved, so opening with no aad must fail.
+    await expect(
+      service.decrypt(principal, { key: 'orders', ciphertext: rewrapped.ciphertext }),
     ).rejects.toMatchObject({ code: 'invalid' });
   });
 
@@ -192,9 +218,13 @@ describe('rewrap across keys and algorithms', () => {
     const moved = await service.rewrap(both, { key: 'a', toKey: 'b', ciphertext: old.ciphertext });
     expect(moved.key).toBe('b');
     const page = await service.audit(principal, { page: 1, size: 50 });
-    expect(page.data.some((row) => row.operation === 'rewrap' && row.metadata?.toKey === 'b')).toBe(
-      true,
+    const okRow = page.data.find(
+      (row) => row.operation === 'rewrap' && row.metadata?.toKey === 'b' && row.result === 'ok',
     );
+    expect(okRow).toBeDefined();
+    // The row's `key` is the source, so it must not claim the destination's version as its own.
+    expect(okRow?.version).toBeUndefined();
+    expect(okRow?.metadata).toMatchObject({ toKey: 'b', toVersion: 1 });
     // A denied call is audited too, with the destination, so a blocked migration leaves a trace.
     expect(
       page.data.some(

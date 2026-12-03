@@ -408,10 +408,11 @@ export interface RewrapInput {
    */
   aad?: string;
   /**
-   * Only with `toKey`: bind the migrated ciphertext to this aad instead of {@link aad}. Pass `''`
-   * to migrate an aad-bound payload to one no `aad` opens.
+   * Bind the migrated ciphertext to this aad instead of {@link aad}. Pass `null` to drop the
+   * binding entirely; `''` is a real (empty) aad, not a way to remove one. Works without `toKey`
+   * too, to rebind the latest version of the same key.
    */
-  toAad?: string;
+  toAad?: string | null;
   /** Same as {@link DecryptInput.context}: recorded in the audit trail, never a secret. */
   context?: string;
 }

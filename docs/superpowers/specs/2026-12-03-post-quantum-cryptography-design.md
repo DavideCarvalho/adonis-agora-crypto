@@ -147,7 +147,9 @@ RewrapResult = { key: string; version: number; ciphertext: string }
   producing `agora:kw1:`). Signing keys are rejected on either side.
 - Capabilities required: `crypto:rewrap:<key>`, `crypto:rewrap:<toKey>`,
   `crypto:encrypt:<toKey>`, `crypto:decrypt:<key>`.
-- Audit record gains additive optional `toKey`/`toVersion`; the plaintext is never returned and
+- Audit record gains additive optional `metadata.toKey`/`metadata.toVersion` on a cross-key rewrap.
+  The row's `key` stays the source and its `version` is left unset, because the source has no such
+  version; the destination's version lives in metadata. The plaintext is never returned and
   exists only for the duration of the call (as today).
 - Migration runbook in docs: create the new key → dual-write/dual-read in the app → `rewrap`
   ciphertexts or wrapped data keys → cut over with `minDecryptionVersion` → delete the old key.
