@@ -1,6 +1,7 @@
 import type { Server } from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
 import { CryptoApi } from '../../src/http/api.js';
+import { transportOperations } from '../../src/operations.js';
 import { memoryCrypto } from '../../src/testing/index.js';
 import { brokerTransport, serveBroker } from '../../src/transports/broker.js';
 import { redisTransport } from '../../src/transports/redis.js';
@@ -174,5 +175,67 @@ describe('call channel: batch verbs', () => {
     expect(await response.json()).toMatchObject({
       results: [{ key: 'pq', sharedSecret: expect.any(String) }],
     });
+  });
+
+  it('drives the batches through the facade, so the facade↔RPC envelope string is asserted', async () => {
+    // The RPC test above hand-writes `{ items, batch: true }`; this one proves the *facade* sends
+    // exactly that shape. A rename on either side would break tenants with no other test failing.
+    const crypto = memoryCrypto({ partition: 'alpha' });
+    await crypto.service.createKey(crypto.principal, { name: 'pq', type: 'ml-kem-768' });
+    const redis = memoryRedis();
+    const stop = await serveBroker(
+      redisTransport({ connection: redis, timeoutMs: 2000 }),
+      createCryptoRpc({ service: crypto.service, verifyTenant }),
+    );
+    const operations = transportOperations(
+      brokerTransport(redisTransport({ connection: redis, timeoutMs: 2000 }), 2000),
+      { get: async () => 'alpha-token' },
+    );
+
+    const encapsulated = await operations.encapsulateBatch([{ key: 'pq' }, { key: 'pq' }]);
+    expect(encapsulated.results).toHaveLength(2);
+    const decapsulated = await operations.decapsulateBatch([
+      { key: 'pq', ciphertext: encapsulated.results[0]!.ciphertext },
+    ]);
+    expect(decapsulated.results[0]?.sharedSecret).toBe(encapsulated.results[0]?.sharedSecret);
+
+    await stop();
+  });
+
+  it('keeps both batch ceilings across the transport', async () => {
+    const crypto = memoryCrypto({ partition: 'alpha' });
+    await crypto.service.createKey(crypto.principal, { name: 'pq', type: 'ml-kem-768' });
+    await crypto.service.createKey(crypto.principal, { name: 'signer', type: 'ml-dsa-44' });
+    const redis = memoryRedis();
+    const stop = await serveBroker(
+      redisTransport({ connection: redis, timeoutMs: 2000 }),
+      createCryptoRpc({ service: crypto.service, verifyTenant }),
+    );
+    const transport = brokerTransport(redisTransport({ connection: redis, timeoutMs: 2000 }), 2000);
+
+    // A batch ceiling is enforced by the operation itself, not re-implemented here: 11 signatures
+    // and 101 encapsulations must fail exactly as they do over HTTP.
+    const tooManySignatures = Array.from({ length: 11 }, () => ({
+      key: 'signer',
+      message: 'm',
+    }));
+    await expect(
+      transport.call({
+        operation: 'sign',
+        input: { items: tooManySignatures, batch: true },
+        token: 'alpha-token',
+      }),
+    ).rejects.toThrow(/at most 10/);
+
+    const tooManyEncapsulations = Array.from({ length: 101 }, () => ({ key: 'pq' }));
+    await expect(
+      transport.call({
+        operation: 'encapsulate',
+        input: { items: tooManyEncapsulations, batch: true },
+        token: 'alpha-token',
+      }),
+    ).rejects.toThrow(/at most 100/);
+
+    await stop();
   });
 });

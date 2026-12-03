@@ -39,7 +39,10 @@ const columns: Column<KeyVersion>[] = [
     hideBelow: 'md',
     cell: (row) => (
       <span className="mono text-[10.5px] text-faint">
-        {row.publicKey ? `${row.publicKey.crv} · ${shortKid(row.publicKey.x, 10)}` : '—'}
+        {/* A PQ half has no `crv`: show its algorithm instead. */}
+        {row.publicKey
+          ? `${row.publicKey.crv ?? row.publicKey.alg ?? '—'} · ${shortKid(row.publicKey.x, 10)}`
+          : '—'}
       </span>
     ),
   },

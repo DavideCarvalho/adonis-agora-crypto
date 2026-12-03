@@ -200,7 +200,7 @@ export function cryptoDevTools(
           operation: {
             type: 'string',
             description:
-              'encrypt, decrypt, rewrap, datakey, sign, verify, hmac, public-key, read, create, rotate, policy, delete, export.',
+              'encrypt, decrypt, encapsulate, decapsulate, rewrap, datakey, sign, verify, hmac, public-key, read, create, rotate, policy, delete, export.',
           },
           result: { type: 'string', enum: ['ok', 'denied', 'error'] },
           actor: { type: 'string', description: 'Exact actor, e.g. `cli:davi` or `mcp:abc`.' },

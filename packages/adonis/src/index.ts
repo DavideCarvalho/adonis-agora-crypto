@@ -46,7 +46,6 @@ export {
   type HmacInput,
   type HmacResult,
   isKemKeyType,
-  isPqKeyType,
   isPqSigningKeyType,
   isValidKeyName,
   type Jwks,

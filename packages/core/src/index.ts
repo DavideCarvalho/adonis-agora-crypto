@@ -70,9 +70,6 @@ export function isKemKeyType(value: unknown): value is KemKeyType {
 export function isPqSigningKeyType(value: unknown): value is PqSigningKeyType {
   return includesType(PQ_SIGNING_KEY_TYPES, value);
 }
-export function isPqKeyType(value: unknown): value is PqKeyType {
-  return includesType(PQ_KEY_TYPES, value);
-}
 
 /** Types that encrypt and decrypt (`x25519` seals to a public key; the others are symmetric). */
 export const ENCRYPTION_KEY_TYPES: readonly CryptoKeyType[] = ['aes256-gcm', 'x25519'];

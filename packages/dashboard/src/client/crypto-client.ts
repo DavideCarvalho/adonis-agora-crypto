@@ -30,10 +30,6 @@ export type KeyType =
   | 'slh-dsa-shake-256f'
   | 'slh-dsa-shake-256s';
 
-/**
- * A published half. Classical keys are JWKs (`crv`); a PQ key is a raw base64url `x` with its
- * `alg`, never a JWKS entry.
- */
 /** Types whose versions publish a public half: the classical asymmetric pair and every PQ type. */
 const PUBLIC_HALF_TYPES: readonly KeyType[] = [
   'x25519',
@@ -67,6 +63,10 @@ export function isPqHalf(half: PublicHalf): boolean {
   return half.kty === 'AKP';
 }
 
+/**
+ * A published half. Classical keys are JWKs (`crv`); a PQ key is a raw base64url `x` with its
+ * `alg` and `kty: 'AKP'`, never a JWKS entry.
+ */
 export interface PublicHalf {
   crv?: string;
   kty?: string;
