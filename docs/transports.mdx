@@ -48,13 +48,18 @@ That also means the broker never replaces the API: it is an extra consumer next 
 | Driver | Call channel | Peer |
 | --- | --- | --- |
 | `transports.http({ url, fetch?, timeoutMs? })` (default) | request/response over `POST /_crypto/v1/transport` | none (global `fetch`; `fetch` lets you add mTLS, a proxy or the crypto envelope) |
-| `transports.redis({ connection, prefix?, timeoutMs? })` | request on `<prefix>:requests`, reply on `<prefix>:reply:<id>` | `@adonisjs/redis` (or any ioredis-shaped connection) |
+| `transports.redis({ connection, prefix?, timeoutMs? })` | request on `<prefix>:requests`, reply on `<prefix>:reply:<id>` | `@adonisjs/redis` (or any ioredis-shaped connection); Redis **6.0+** |
 | `transports.bullmq({ connection, queueName?, prefix?, timeoutMs? })` | native reply: `job.waitUntilFinished(queueEvents)` returns the worker's result | `bullmq` (loaded lazily) |
 | `transports.queue({ connection, dispatch, consume, prefix?, timeoutMs? })` | request via `@adonisjs/queue`, reply on Redis (`<prefix>:reply:<id>`) — the queue has no await-result | `@adonisjs/queue` |
 | `transports.durable({ engine \| gateway, workflow?, timeoutMs? })` | native reply: `start('crypto.call', …)` resolves with the run result | `@adonis-agora/durable` (injected) |
 
 Both carry the same envelope (`v`, `id`, `operation`, `input`, `token`, `issuedAt`), so switching
 drivers is a config change, not a code change.
+
+The Redis driver needs **Redis 6.0 or newer**. Its serve loop blocks in `BRPOP` with a fractional
+timeout (100 ms) so `stop()` does not sit out a whole second on shutdown; Redis 5.0 parses that
+timeout as an integer and rejects a fraction. Redis 6 was released in 2020 and is the oldest line
+still receiving security fixes upstream.
 
 ### Reply per driver
 

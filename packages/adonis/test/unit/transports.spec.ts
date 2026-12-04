@@ -201,4 +201,22 @@ describe('tenant transports', () => {
 
     await stop();
   });
+
+  it('shuts down without sitting out the blocking pop', async () => {
+    // The serve loop parks in a blocking `brpop`, which cannot be cancelled: the only thing that
+    // ends the wait is the timeout. A one-second block therefore made every shutdown cost a
+    // second, and a deploy's SIGTERM paid it per transport. Assert the wait is well under that,
+    // so a future edit cannot quietly put a 1s (or default-30s) block back.
+    const redis = memoryRedis();
+    const stop = await redisTransport({ connection: redis, timeoutMs: 2000 }).serve(
+      async () => null,
+    );
+
+    // Let the loop reach its first park, so the measurement covers a blocked wait.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    const at = performance.now();
+    await stop();
+    expect(performance.now() - at).toBeLessThan(500);
+  });
 });

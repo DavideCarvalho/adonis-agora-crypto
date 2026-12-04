@@ -22,6 +22,21 @@ export {
   storedPublicKey,
 } from './identity.js';
 export {
+  type BrowserPqKeyPair,
+  decapsulate as decapsulatePq,
+  encapsulate as encapsulatePq,
+  generatePqKeyPair as generatePqKeyPairPq,
+  openPqWith,
+  type PqSealOptions,
+  pqKeyPairFromSeed,
+  publicPqKey,
+  sealedPqKid,
+  sealPqTo,
+  serverKidOf,
+  sign as signPq,
+  verify as verifyPq,
+} from './pqc.js';
+export {
   type CryptoContextValue,
   CryptoProvider,
   useCrypto,

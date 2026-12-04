@@ -97,6 +97,37 @@ or tests:
 </CryptoProvider>
 ```
 
+## Post-quantum keys
+
+The package also does PQ key pairs, with primitives that match the server's:
+
+```ts
+import { generatePqKeyPairPq, publicPqKey, sealPqTo, openPqWith } from '@adonis-agora/crypto-react'
+
+const pair = generatePqKeyPairPq('ml-kem-768')
+const published = publicPqKey(pair)                  // { kty: 'AKP', alg, x, kid }
+
+const sealed = sealPqTo(published, 'laudo do paciente', { aad: 'grant:7' })
+openPqWith(pair, sealed, { aad: 'grant:7' })         // 'laudo do paciente'
+```
+
+`agora:pk2:` is the PQ envelope: ML-KEM + HKDF-SHA256 + AES-256-GCM, and only `openPqWith` opens it —
+the server has no `pk2` reader. The server's counterpart is `agora:kw1`, which only `decrypt` opens.
+Same primitives, two envelopes for two jobs.
+
+`signPq(alg, secretKey, message)` and `verifyPq(alg, publicKey, message, signature)` are the detached
+signature primitives: the message is a `Uint8Array`, keys are base64url, and the signature comes back
+as bare base64url. **That bare signature is not the server's wire form** — the server speaks
+`agora:sig2:<key>:<version>:<base64url>` and `service.verify` will reject a bare blob as `invalid`.
+Use the browser pair to sign and verify on the device, or wrap the bytes yourself if the server must
+check it. The X25519 identity and `agora:pk1:` above are unchanged and byte-compatible.
+
+These are functions, not hooks — there is no `useSealPqTo` in this release; call them from your own
+component. The kid is always derived from the public half (never set by the caller), and base64url is
+strict on both sides. Read the [post-quantum page](/docs/crypto/post-quantum#browser) before
+importing server material: same-length key material from another family cannot be detected, and an
+SLH-DSA key built from unrelated bytes signs but never verifies.
+
 ## What it does not do
 
 - It does not talk to the crypto server: register the public key and store the shares through your

@@ -2,7 +2,7 @@ import type {
   CryptoAuditRecord,
   CryptoKeyType,
   OffsetPage,
-  PublicJwk,
+  StoredPublicKey,
 } from '@adonis-agora/crypto-core';
 
 /** One named key, without any material. */
@@ -36,7 +36,8 @@ export interface CryptoKeyVersionRecord {
   /** `agora:v1:…`; never plaintext key material. */
   sealed: string;
   kid?: string;
-  publicKey?: PublicJwk;
+  /** An OKP JWK on `x25519`/`ed25519`; raw base64url bytes (`kty: 'AKP'`) on PQ keys. */
+  publicKey?: StoredPublicKey;
   createdAt: string;
   createdBy: string;
 }

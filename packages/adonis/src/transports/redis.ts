@@ -22,6 +22,22 @@ export interface RedisTransportOptions {
   timeoutMs?: number;
 }
 
+/**
+ * How long the serve loop parks in `brpop`.
+ *
+ * `brpop` cannot be cancelled, so this block is what `stop()` must wait out: at one second, every
+ * shutdown of a Redis-backed transport spent a second doing nothing, and a deploy's SIGTERM paid it
+ * per transport. 100ms takes the measured shutdown from ~1070ms to ~190ms against a real Redis 7.4.
+ *
+ * A fraction needs Redis 6.0+ (5.0 parsed the timeout as an integer and rejects it), and `docs`
+ * states that floor rather than leaving it implicit. Two other fixes were tried and rejected:
+ * signalling from `stop()` by pushing to a wake list does not work, because the push goes out on the
+ * very connection parked in the blocking read and never reaches the server; and racing the parked
+ * call against a promise settled by `stop()` loses any message that arrives while the race is
+ * abandoned, because the abandoned call still consumes it. Both look correct until measured.
+ */
+const SERVE_BLOCK_SECONDS = 0.1;
+
 const keys = (prefix: string) => ({
   requests: `${prefix}:requests`,
   reply: (id: string) => `${prefix}:reply:${id}`,
@@ -74,7 +90,7 @@ function buildRedisTransport(options: RedisTransportOptions): BrokerDriver {
       let running = true;
       const loop = (async () => {
         while (running) {
-          const popped = await options.connection.brpop([k.requests], 1);
+          const popped = await options.connection.brpop([k.requests], SERVE_BLOCK_SECONDS);
           if (popped === null) continue;
           let message: unknown;
           try {

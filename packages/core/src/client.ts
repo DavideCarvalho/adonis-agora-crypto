@@ -9,8 +9,12 @@ import {
   type CursorPage,
   type DataKeyInput,
   type DataKeyResult,
+  type DecapsulateInput,
+  type DecapsulateResult,
   type DecryptInput,
   type DecryptResult,
+  type EncapsulateInput,
+  type EncapsulateResult,
   type EncryptInput,
   type EncryptResult,
   type ExportKeyResult,
@@ -261,6 +265,14 @@ export class CryptoClient {
     return this.#request('POST', '/v1/decrypt', input);
   }
 
+  encapsulate(input: EncapsulateInput): Promise<EncapsulateResult> {
+    return this.#request('POST', '/v1/encapsulate', input);
+  }
+
+  decapsulate(input: DecapsulateInput): Promise<DecapsulateResult> {
+    return this.#request('POST', '/v1/decapsulate', input);
+  }
+
   rewrap(input: RewrapInput): Promise<RewrapResult> {
     return this.#request('POST', '/v1/rewrap', input);
   }
@@ -287,6 +299,14 @@ export class CryptoClient {
 
   decryptBatch(inputs: readonly DecryptInput[]): Promise<BatchResult<DecryptResult>> {
     return this.#request('POST', '/v1/decrypt/batch', { items: inputs });
+  }
+
+  encapsulateBatch(inputs: readonly EncapsulateInput[]): Promise<BatchResult<EncapsulateResult>> {
+    return this.#request('POST', '/v1/encapsulate/batch', { items: inputs });
+  }
+
+  decapsulateBatch(inputs: readonly DecapsulateInput[]): Promise<BatchResult<DecapsulateResult>> {
+    return this.#request('POST', '/v1/decapsulate/batch', { items: inputs });
   }
 
   signBatch(inputs: readonly SignInput[]): Promise<BatchResult<SignResult>> {

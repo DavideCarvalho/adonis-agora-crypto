@@ -33,7 +33,7 @@ On the side that has the data (the patient's session, or a worker that already h
 
 ```ts
 // The crypto kit is copied into every Agora lib and into the app that seals:
-import { sealTo } from '#lib/crypto-kit/index.js'
+import { sealTo } from '@adonis-agora/crypto-react'
 
 const shared = sealTo(publicJwk, JSON.stringify({ examId, pdfUrl, notes }), {
   aad: `grant:${grant.id}`,
@@ -47,7 +47,7 @@ database, a backup, the crypto server and every log see ciphertext only.
 ## 3. Only the recipient opens it
 
 ```ts
-import { openWith } from '#lib/crypto-kit/index.js'
+import { openWith } from '@adonis-agora/crypto-react'
 
 const payload = JSON.parse(openWith(recipientPrivateJwk, grant.shared, { aad: `grant:${grant.id}` }))
 ```
@@ -136,6 +136,45 @@ emitter.emit(
   `agora:config:sealed.open` — not `agora:crypto:sealed.open`, which would read as if the crypto lib
   had seen the open (it cannot: recipient-held is opened on the device) — and calls
   `tenant.onSealedOpen(event)` with the same payload.
+
+## Post-quantum sharing
+
+The same flow works with a PQ recipient. The server holds an `ml-kem` key's public half instead of
+an X25519 JWK, and the browser seals with `agora:pk2:`:
+
+```sh
+node ace crypto:keys:create doctor-42-pq --type ml-kem-768
+```
+
+The sealing side fetches the **recipient's** published half — not its own — and seals to it:
+
+```ts
+import { sealPqTo } from '@adonis-agora/crypto-react'
+
+const { type, kid, publicKey } = await fetch('/api/crypto/keys/doctor-42-pq/public').then((r) => r.json())
+const sealed = sealPqTo(
+  { alg: type, x: publicKey, kid },   // the doctor's half, not the caller's
+  payload,
+  { aad: `grant:${grant.id}` },
+)
+```
+
+`sealPqTo` accepts `{ alg, kid, x }` (the published shape) or `{ alg, kid, publicKey }` (a local
+`BrowserPqKeyPair`). Passing your *own* pair here would seal the share to yourself, which is the
+easiest mistake to make with this API.
+
+Two differences from the X25519 flow:
+
+- **The public half is raw base64url**, not a JWK: `{ kty: 'AKP', alg, x, kid }`. It is not in the
+  JWKS; `jwks` stays classical-only.
+- **The device must hold the PQ private key**, and a browser-generated ML-KEM pair cannot be imported
+  by the server (noble does not expose the seed). If the server must also hold the key — a support
+  flow — create it on the server and import it into the browser with `pqKeyPairFromSeed`.
+- **The envelope is browser-only.** The doctor opens the share with `openPqWith`; the server has no
+  `agora:pk2` reader, so it cannot audit or relay the plaintext.
+
+A share sealed to an ML-KEM key opens only on the device that holds the matching private key, exactly
+like `agora:pk1`. See [Post-quantum](/docs/crypto/post-quantum#browser).
 
 ## Why not just a shared symmetric key?
 

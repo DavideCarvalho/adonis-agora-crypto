@@ -7,6 +7,7 @@ import { Button } from '../agora-kit/ui/button';
 import { Input } from '../agora-kit/ui/input';
 import { Skeleton } from '../agora-kit/ui/skeleton';
 import type { KeyTestResult, KeyVersion } from '../client/crypto-client';
+import { hasPublicHalf, isPqHalf } from '../client/crypto-client';
 import { testDeniedReason } from './capabilities';
 import { useConsole } from './console-context';
 import { exactTime, relativeTime, shortKid, versionTone } from './format';
@@ -38,7 +39,10 @@ const columns: Column<KeyVersion>[] = [
     hideBelow: 'md',
     cell: (row) => (
       <span className="mono text-[10.5px] text-faint">
-        {row.publicKey ? `${row.publicKey.crv} · ${shortKid(row.publicKey.x, 10)}` : '—'}
+        {/* A PQ half has no `crv`: show its algorithm instead. */}
+        {row.publicKey
+          ? `${row.publicKey.crv ?? row.publicKey.alg ?? '—'} · ${shortKid(row.publicKey.x, 10)}`
+          : '—'}
       </span>
     ),
   },
@@ -304,13 +308,18 @@ export function KeyPage({ name, onBack }: { name: string; onBack: () => void }) 
               </div>
             </Panel>
 
-            {data.type === 'x25519' || data.type === 'ed25519' ? (
+            {hasPublicHalf(data.type) ? (
               <Panel
                 title="Public keys"
                 description="what a caller seals to, or verifies a signature with"
                 action={
                   <Toolbar label="Public key actions">
-                    <Badge variant="outline">JWKS</Badge>
+                    {/* A PQ half is raw base64url bytes served as AKP, not a JWKS entry. */}
+                    <Badge variant="outline">
+                      {data.versions.some((v) => v.publicKey && isPqHalf(v.publicKey))
+                        ? 'raw base64url'
+                        : 'JWKS'}
+                    </Badge>
                   </Toolbar>
                 }
               >

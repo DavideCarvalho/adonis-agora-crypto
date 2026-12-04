@@ -5,8 +5,12 @@ import type {
   CryptoOverview,
   DataKeyInput,
   DataKeyResult,
+  DecapsulateInput,
+  DecapsulateResult,
   DecryptInput,
   DecryptResult,
+  EncapsulateInput,
+  EncapsulateResult,
   EncryptInput,
   EncryptResult,
   ExportKeyResult,
@@ -66,7 +70,20 @@ const crypto = {
     return getRuntime().operations.decrypt(input);
   },
 
-  /** Re-encrypts with the latest version without returning the plaintext. */
+  /** Starts a KEM exchange with an ML-KEM key: returns the ciphertext and the raw shared secret. */
+  encapsulate(input: EncapsulateInput): Promise<EncapsulateResult> {
+    return getRuntime().operations.encapsulate(input);
+  },
+
+  /** Recovers the shared secret a `kct1` ciphertext carries. */
+  decapsulate(input: DecapsulateInput): Promise<DecapsulateResult> {
+    return getRuntime().operations.decapsulate(input);
+  },
+
+  /**
+   * Re-encrypts without returning the plaintext: same key to its latest version, or another key
+   * (`toKey`) to migrate algorithms.
+   */
   rewrap(input: RewrapInput): Promise<RewrapResult> {
     return getRuntime().operations.rewrap(input);
   },

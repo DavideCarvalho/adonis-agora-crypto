@@ -26,6 +26,29 @@ change that touches the hot paths, and on the machine class you deploy to.
 - **An in-process HTTP hop costs more than the cipher**: ~0.4–0.6 ms p50 through `/_crypto/v1` with a
   memory store. A remote hop adds the network on top; batch when a loop would make one call per row.
 
+## Post-quantum is a different order of cost
+
+PQ operations are not microsecond-scale like AES. Signing and key generation dominate; verification
+is cheap.
+
+`pnpm bench` now includes the post-quantum sections — ML-DSA and every SLH-DSA parameter set for
+sign/verify, the three ML-KEM sets for encapsulate/decapsulate, and key generation with p50/p95.
+Use it on your own hardware; the numbers move by up to ~2× between runs on a loaded box.
+
+| Family | Sign | Verify |
+| --- | --- | --- |
+| ML-DSA | 1–5 ms | 0.3–1 ms |
+| SLH-DSA `-f` | 15–250 ms | 1–9 ms |
+| SLH-DSA `-s` | 0.3–2.3 s | 1–5 ms |
+
+ML-KEM encapsulation and decapsulation are tens to hundreds of microseconds. Key generation is where
+the surprise is: the SLH-DSA `s` sets take 30–160 ms at p50 with a p95 up to ~450 ms, so `createKey` or
+`rotateKey` on one of those can stall a request. Create them out of band. The `-f` sets sign fast but
+still take 0.5–7 ms at p50 to generate a key, so they are not as free as ML-KEM or ML-DSA.
+
+The full per-family discussion, including why the fine ordering inside a family is not measurable on a
+shared box, is in [Post-quantum](/docs/crypto/post-quantum#cost).
+
 ## Measured (Node 24.22.2, this repo, one vCPU)
 
 | Path | 128 B | 4 KiB | 64 KiB | 1 MiB |

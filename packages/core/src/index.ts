@@ -7,25 +7,87 @@
 /** The resource (RFC 8707) every crypto server answers for: the `aud` of tenant tokens. */
 export const CRYPTO_RESOURCE = 'urn:agora:crypto';
 
-/** The key types a server can hold. */
-export const CRYPTO_KEY_TYPES = ['aes256-gcm', 'x25519', 'ed25519', 'hmac-sha256'] as const;
+/** The key types a server can hold: 4 classical + 18 NIST post-quantum. */
+export const CRYPTO_KEY_TYPES = [
+  'aes256-gcm',
+  'x25519',
+  'ed25519',
+  'hmac-sha256',
+  'ml-kem-512',
+  'ml-kem-768',
+  'ml-kem-1024',
+  'ml-dsa-44',
+  'ml-dsa-65',
+  'ml-dsa-87',
+  'slh-dsa-sha2-128f',
+  'slh-dsa-sha2-128s',
+  'slh-dsa-sha2-192f',
+  'slh-dsa-sha2-192s',
+  'slh-dsa-sha2-256f',
+  'slh-dsa-sha2-256s',
+  'slh-dsa-shake-128f',
+  'slh-dsa-shake-128s',
+  'slh-dsa-shake-192f',
+  'slh-dsa-shake-192s',
+  'slh-dsa-shake-256f',
+  'slh-dsa-shake-256s',
+] as const;
 export type CryptoKeyType = (typeof CRYPTO_KEY_TYPES)[number];
+
+/** FIPS 203 KEMs (parameter set in the name). */
+export const KEM_KEY_TYPES = ['ml-kem-512', 'ml-kem-768', 'ml-kem-1024'] as const;
+/** FIPS 204 signatures. */
+export const ML_DSA_KEY_TYPES = ['ml-dsa-44', 'ml-dsa-65', 'ml-dsa-87'] as const;
+/** FIPS 205 signatures: sha2/shake × 128/192/256 × f/s. */
+export const SLH_DSA_KEY_TYPES = [
+  'slh-dsa-sha2-128f',
+  'slh-dsa-sha2-128s',
+  'slh-dsa-sha2-192f',
+  'slh-dsa-sha2-192s',
+  'slh-dsa-sha2-256f',
+  'slh-dsa-sha2-256s',
+  'slh-dsa-shake-128f',
+  'slh-dsa-shake-128s',
+  'slh-dsa-shake-192f',
+  'slh-dsa-shake-192s',
+  'slh-dsa-shake-256f',
+  'slh-dsa-shake-256s',
+] as const;
+export const PQ_SIGNING_KEY_TYPES = [...ML_DSA_KEY_TYPES, ...SLH_DSA_KEY_TYPES] as const;
+export const PQ_KEY_TYPES = [...KEM_KEY_TYPES, ...PQ_SIGNING_KEY_TYPES] as const;
+export type KemKeyType = (typeof KEM_KEY_TYPES)[number];
+export type PqSigningKeyType = (typeof PQ_SIGNING_KEY_TYPES)[number];
+export type PqKeyType = (typeof PQ_KEY_TYPES)[number];
+
+const includesType = (list: readonly string[], value: unknown): boolean =>
+  typeof value === 'string' && list.includes(value);
+export function isCryptoKeyType(value: unknown): value is CryptoKeyType {
+  return includesType(CRYPTO_KEY_TYPES, value);
+}
+export function isKemKeyType(value: unknown): value is KemKeyType {
+  return includesType(KEM_KEY_TYPES, value);
+}
+export function isPqSigningKeyType(value: unknown): value is PqSigningKeyType {
+  return includesType(PQ_SIGNING_KEY_TYPES, value);
+}
 
 /** Types that encrypt and decrypt (`x25519` seals to a public key; the others are symmetric). */
 export const ENCRYPTION_KEY_TYPES: readonly CryptoKeyType[] = ['aes256-gcm', 'x25519'];
 /** Types that produce a detached signature. */
-export const SIGNING_KEY_TYPES: readonly CryptoKeyType[] = ['ed25519'];
-/** Types with a public half that can be exported as a JWKS. */
-export const ASYMMETRIC_KEY_TYPES: readonly CryptoKeyType[] = ['x25519', 'ed25519'];
-
-export function isCryptoKeyType(value: unknown): value is CryptoKeyType {
-  return typeof value === 'string' && (CRYPTO_KEY_TYPES as readonly string[]).includes(value);
-}
+export const SIGNING_KEY_TYPES: readonly CryptoKeyType[] = ['ed25519', ...PQ_SIGNING_KEY_TYPES];
+/** Types with a public half. PQ public halves are raw bytes, not JWKs. */
+export const ASYMMETRIC_KEY_TYPES: readonly CryptoKeyType[] = [
+  'x25519',
+  'ed25519',
+  ...PQ_KEY_TYPES,
+];
 
 /** Every operation the server performs on a key. */
 export const CRYPTO_OPERATIONS = [
   'encrypt',
   'decrypt',
+  'encapsulate',
+  'decapsulate',
   'rewrap',
   'datakey',
   'sign',
@@ -63,7 +125,13 @@ export const CRYPTO_SCOPES = {
 } as const;
 
 /** Every capability that gives full access to an operation on a key. `*` matches any segment(s). */
-export const CRYPTO_WILDCARDS = ['crypto:*', 'crypto:encrypt:*', 'crypto:decrypt:*'] as const;
+export const CRYPTO_WILDCARDS = [
+  'crypto:*',
+  'crypto:encrypt:*',
+  'crypto:decrypt:*',
+  'crypto:encapsulate:*',
+  'crypto:decapsulate:*',
+] as const;
 
 /**
  * Where the key name sits in a required capability: `crypto:<operation>:<key>` (index 2) or
@@ -160,6 +228,14 @@ export interface PublicJwk {
   alg?: 'EdDSA' | 'ECDH-ES';
 }
 
+/** A PQ public half: `x` is base64url raw-public bytes; no JWK exists for these algorithms. */
+export interface PqPublicKey {
+  kty: 'AKP';
+  alg: PqKeyType;
+  x: string;
+  kid: string;
+}
+export type StoredPublicKey = PublicJwk | PqPublicKey;
 export interface Jwks {
   keys: PublicJwk[];
 }
@@ -171,8 +247,8 @@ export interface CryptoKeyVersionView {
   createdBy: string;
   /** The kit key id: present on `x25519` and `ed25519`. */
   kid?: string;
-  /** The public half: present on `x25519` and `ed25519`. */
-  publicKey?: PublicJwk;
+  /** The public half: an OKP JWK on `x25519`/`ed25519`, raw bytes on PQ keys. */
+  publicKey?: StoredPublicKey;
   /**
    * `latest` is what new writes use; `decryptable` is an older version still accepted down to
    * `minDecryptionVersion`; `retired` is below it and can no longer be used to decrypt.
@@ -297,10 +373,46 @@ export interface DecryptResult {
   plaintext: string;
 }
 
+export interface EncapsulateInput {
+  key: string;
+  /** Audit context only; never a secret. */
+  context?: string;
+}
+export interface EncapsulateResult {
+  key: string;
+  version: number;
+  /** `agora:kct1:<key>:<version>:<base64url>` — what `decapsulate` consumes. */
+  ciphertext: string;
+  /** base64url raw KEM shared secret. Run HKDF-SHA256 before using it as an AEAD key. */
+  sharedSecret: string;
+}
+export interface DecapsulateInput {
+  key: string;
+  ciphertext: string;
+  context?: string;
+}
+export interface DecapsulateResult {
+  key: string;
+  version: number;
+  sharedSecret: string;
+}
+
 export interface RewrapInput {
   key: string;
   ciphertext: string;
+  /** Re-encrypt to a different (possibly PQ) key instead of the same key's latest version. */
+  toKey?: string;
+  /**
+   * The aad the *source* ciphertext was sealed with; a mismatch fails the call. When `toKey` is
+   * set, the destination is bound to the same value unless `toAad` overrides it.
+   */
   aad?: string;
+  /**
+   * Bind the migrated ciphertext to this aad instead of {@link aad}. Pass `null` to drop the
+   * binding entirely; `''` is a real (empty) aad, not a way to remove one. Works without `toKey`
+   * too, to rebind the latest version of the same key.
+   */
+  toAad?: string | null;
   /** Same as {@link DecryptInput.context}: recorded in the audit trail, never a secret. */
   context?: string;
 }
@@ -367,13 +479,21 @@ export interface HmacResult {
   hmac: string;
 }
 
-export interface PublicKeyResult {
+export interface ClassicalPublicKeyResult {
   key: string;
   type: 'x25519' | 'ed25519';
   kid: string;
   jwk: PublicJwk;
   jwks: Jwks;
 }
+export interface PqPublicKeyResult {
+  key: string;
+  type: PqKeyType;
+  kid: string;
+  /** base64url raw-public bytes. */
+  publicKey: string;
+}
+export type PublicKeyResult = ClassicalPublicKeyResult | PqPublicKeyResult;
 
 /** A batch call: answers in the same order as the inputs. */
 export interface BatchResult<T> {
@@ -401,7 +521,11 @@ export interface ExportKeyResult {
   key: string;
   type: CryptoKeyType;
   version: number;
-  /** The private key: base64url bytes for symmetric types, a private JWK for asymmetric ones. */
+  /**
+   * The private key: base64url bytes for symmetric types, a private JWK for `x25519`/`ed25519`,
+   * and base64url private material for post-quantum types (a seed for ML-KEM/ML-DSA; the expanded
+   * `raw-private` key for SLH-DSA).
+   */
   material: string | Record<string, unknown>;
   kid?: string;
 }

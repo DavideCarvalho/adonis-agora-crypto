@@ -13,6 +13,8 @@ import { exactTime, relativeTime, resultTone } from './format';
 const OPERATIONS = [
   'encrypt',
   'decrypt',
+  'encapsulate',
+  'decapsulate',
   'rewrap',
   'datakey',
   'sign',

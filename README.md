@@ -2,7 +2,8 @@
 
 A crypto server and client for AdonisJS apps — think HashiCorp Vault Transit or a small KMS. One app
 holds named, versioned keys; every other app asks it to encrypt, decrypt, sign or produce a data key,
-and no key material ever leaves the server. Part of the [Agora](https://davidecarvalho.github.io/agora)
+and no key material ever leaves the server. Includes the 18 NIST post-quantum key types (ML-KEM,
+ML-DSA, SLH-DSA) for new keys and for migrating existing ciphertext with `rewrap({ toKey })`. Part of the [Agora](https://davidecarvalho.github.io/agora)
 ecosystem.
 
 ```
@@ -10,7 +11,7 @@ packages/core       @adonis-agora/crypto-core      wire contracts, key types, ca
 packages/adonis     @adonis-agora/crypto           the server (standalone/control-plane) and the tenant side: keys, operations, audit, HTTP API
 packages/dashboard  @adonis-agora/crypto-dashboard the console (React SPA)
 packages/integrations @adonis-agora/crypto-integrations 0.x seams for authkit, agent, config, durable, flags, http
-packages/react      @adonis-agora/crypto-react    browser/React X25519 identity, sealTo/openWith, passphrase-sealed storage
+packages/react      @adonis-agora/crypto-react    browser X25519 + post-quantum identity, sealTo/sealPqTo, passphrase-sealed storage
 ```
 
 ```sh
@@ -67,11 +68,15 @@ const { ciphertext } = await crypto.encrypt({ key: 'pii', plaintext: email })
 const { plaintext } = await crypto.decrypt({ key: 'pii', ciphertext })
 ```
 
-- **Keys** are named per app (partition), typed `aes256-gcm`, `x25519`, `ed25519` or `hmac-sha256`,
-  and versioned: rotating adds a version, and old ciphertext keeps opening down to
-  `minDecryptionVersion`.
+- **Keys** are named per app (partition) and versioned: rotating adds a version, and old ciphertext
+  keeps opening down to `minDecryptionVersion`. Types are `aes256-gcm`, `x25519`, `ed25519`,
+  `hmac-sha256`, plus the 18 post-quantum ones (`ml-kem-*`, `ml-dsa-*`, `slh-dsa-*`).
 - **Operations** over HTTP (`/_crypto/v1/...`) or in process: encrypt, decrypt, rewrap (no plaintext
   back), generate data key (envelope), sign, verify, hmac, public key / JWKS, with batch variants.
+  KEM keys add `encapsulate`/`decapsulate`.
+- **Post-quantum**: ML-KEM, ML-DSA and SLH-DSA keys work with the same verbs, and
+  `rewrap({ toKey })` migrates existing ciphertext between algorithms without returning the
+  plaintext. See [Post-quantum cryptography](https://davidecarvalho.github.io/agora/docs/crypto/post-quantum).
 - **Key material at rest is never plain**: sealed by the Agora crypto kit, rooted in the app's
   encryption service or a cloud KMS (`KmsAdapter`).
 - **Authorization** comes from the verified tenant token: `crypto:encrypt:<key>`,

@@ -29,6 +29,15 @@ const { plaintext } = await crypto.decrypt({ key: 'media', ciphertext, aad: 'med
 - What comes back is `agora:ct1:<key>:<version>:…` for `aes256-gcm`, `agora:pk1:<kid>:…` for
   `x25519`. Treat it as opaque.
 
+| Envelope | Written by | Opened by |
+| --- | --- | --- |
+| `agora:ct1:<key>:<version>:…` | `encrypt`, `rewrap` (AES) | `decrypt` |
+| `agora:pk1:<kid>:…` | `encrypt`, `rewrap` (X25519) | `decrypt`, kit `openWith` |
+| `agora:kct1:<key>:<version>:…` | `encapsulate` | `decapsulate` (unauthenticated) |
+| `agora:kw1:<key>:<version>:…` | `rewrap` to a KEM key | `decrypt` (AAD-bound, versioned) |
+| `agora:sig2:<key>:<version>:…` | `sign` with a PQ key | `verify` |
+| `agora:pk2:<kid>:…` | browser `sealPqTo` | browser `openPqWith` |
+
 A tampered ciphertext, a wrong `aad` or a retired version is a `400` with
 `{ error, code: 'invalid' }` — never a partially decrypted value.
 
@@ -42,6 +51,20 @@ const { ciphertext: fresh, version } = await crypto.rewrap({ key: 'media', ciphe
 
 Use it after a rotation to move old rows, and as the "migrate slowly" tool: the value stays readable
 the whole time.
+
+With `toKey` it also migrates to another key, including across algorithms:
+
+```ts
+const { ciphertext, key } = await crypto.rewrap({
+  key: 'orders', toKey: 'orders-pq', ciphertext: old,
+  aad: 'row-42', toAad: 'order:99',   // optional rebind; null drops the binding
+})
+```
+
+`aad` is the source binding, `toAad` the destination's (defaults to the same value; `null` means no
+aad, which is different from `''`). A cross-key rewrap needs `rewrap`+`decrypt` on the source and
+`rewrap`+`encrypt` on the destination. See [Post-quantum](/docs/crypto/post-quantum) for the
+migration runbook.
 
 ## Data keys (envelope encryption)
 
@@ -67,9 +90,32 @@ const { valid } = await crypto.verify({ key: 'webhooks', message: body, signatur
 
 - `message` is utf8 by default; pass `encoding: 'base64url'` for raw bytes.
 - `signature` is `agora:sig1:<kid>:<signature>`, verifiable with the crypto kit's `verify()` and the
-  key's public JWK.
-- `verify` answers `{ valid }` and never throws for a bad signature. It accepts every version's
-  public key, so a rotation does not invalidate signatures made before it.
+  key's public JWK. A PQ key emits `agora:sig2:<key>:<version>:<base64url>` instead; the version is
+  in the envelope so verification does not try every version (SLH-DSA signatures reach ~50 KB).
+- `verify` accepts every version's public key, so a rotation does not invalidate signatures made
+  before it.
+- **The two families answer malformed input differently, and this matters if you branch on it.**
+  `ed25519` returns `{ valid: false }` for anything that is not a well-formed `agora:sig1` envelope —
+  a wrong prefix, a bad kid, bad base64, an empty string. It throws only when the keyring cannot be
+  opened. A PQ key instead **throws** (`invalid`) for a value that is not an `agora:sig2` envelope
+  for that key, and `unreadable` for material it cannot open, because a 50 KB PQ signature is
+  expensive enough that silently swallowing a structural error would hide real bugs.
+- In both cases `{ valid: false }` means exactly "this signature does not verify".
+
+## encapsulate / decapsulate (KEM)
+
+Only for ML-KEM keys. A KEM yields a shared secret, not a ciphertext of a message:
+
+```ts
+const { ciphertext, sharedSecret } = await crypto.encapsulate({ key: 'orders-pq' })
+const { sharedSecret: recovered } = await crypto.decapsulate({ key: 'orders-pq', ciphertext })
+```
+
+- The secret is returned to the caller and never stored; derive an AES key from it with HKDF.
+- `ciphertext` is `agora:kct1:<key>:<version>:<base64url>`.
+- **`kct1` is not authenticated** and ML-KEM rejects implicitly: a ciphertext made for another key
+  returns a *different* secret instead of an error. Use `rewrap({ toKey })` (which writes the
+  AAD-bound `agora:kw1`) when provenance matters.
 
 ## hmac
 
@@ -82,16 +128,31 @@ base64url HMAC-SHA256 with the latest version of an `hmac-sha256` key.
 ## Public keys and JWKS
 
 ```ts
-const { kid, jwk, jwks } = await crypto.keys.publicKey('inbox')   // X25519: seal to it
-const all = await crypto.jwks('webhooks')                          // every version, newest first
+const published = await crypto.keys.publicKey('inbox')   // X25519: seal to it
 ```
 
-A caller can seal with the public JWK through the crypto kit:
+`publicKey` returns a union: an `x25519`/`ed25519` key answers `{ key, type, kid, jwk, jwks }`, a
+post-quantum key answers `{ key, type, kid, publicKey }` with raw base64url bytes. Narrow with
+`'jwk' in published` / `'publicKey' in published`.
+
+`jwk` and `jwks` here both describe the **current** version — `jwks` is a one-key set, not the whole
+history. For every version as a JWKS (so a rotation does not break a caller), use the
+`GET /_crypto/v1/keys/<name>/jwks` route; see [Sharing](/docs/crypto/sharing).
+
+The server package does not synthesise a browser envelope, so a caller seals with the JWK it was
+given. Do it from `@adonis-agora/crypto-react`, which exports the same `sealTo` the browser SDK uses
+and writes an `agora:pk1:` the server opens:
 
 ```ts
-import { sealTo } from '@adonis-agora/crypto/…' // or the app's own crypto-kit copy
-const sealed = sealTo(jwk, 'only the server opens this')
+import { sealTo } from '@adonis-agora/crypto-react'
+
+if ('jwk' in published) {
+  const sealed = sealTo(published.jwk, 'only the server opens this')
+}
 ```
+
+For a PQ key there is no JWK: publish `{ kty: 'AKP', alg, x, kid }` and seal in the browser with
+`sealPqTo`, which writes `agora:pk2`. See [Post-quantum](/docs/crypto/post-quantum#browser).
 
 ## Does a key exist?
 
@@ -108,7 +169,8 @@ transports (`keys.has`).
 
 ## Batches
 
-`encrypt`, `decrypt`, `sign` and `verify` have batch variants (at most 100 items). Answers are in
+`encrypt`, `decrypt`, `encapsulate`, `decapsulate`, `sign` and `verify` have batch variants (at most
+100 items; a *signing* batch is capped at 10, because each signature can cost seconds). Answers are in
 input order; a failing item fails the call with its index:
 
 ```ts
@@ -124,11 +186,12 @@ const { results } = await client.encryptBatch([
 | --- | --- |
 | encrypt | `POST /_crypto/v1/encrypt` |
 | decrypt | `POST /_crypto/v1/decrypt` |
+| encapsulate / decapsulate | `POST /_crypto/v1/encapsulate`, `POST /_crypto/v1/decapsulate` |
 | rewrap | `POST /_crypto/v1/rewrap` |
 | data key | `POST /_crypto/v1/datakeys` |
 | sign / verify | `POST /_crypto/v1/sign`, `POST /_crypto/v1/verify` |
 | hmac | `POST /_crypto/v1/hmac` |
-| batches | `POST /_crypto/v1/{encrypt,decrypt,sign,verify}/batch` |
+| batches | `POST /_crypto/v1/{encrypt,decrypt,encapsulate,decapsulate,sign,verify}/batch` |
 | keys | `GET/POST /_crypto/v1/keys`, `GET/PATCH/DELETE /_crypto/v1/keys/:name` |
 | rotate | `POST /_crypto/v1/keys/:name/rotate` |
 | public key / JWKS | `GET /_crypto/v1/keys/:name/public`, `GET /_crypto/v1/keys/:name/jwks` |

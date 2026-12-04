@@ -17,6 +17,10 @@ const KEY_TYPES: Array<{ type: string; what: string; public: string }> = [
   { type: 'x25519', what: 'seal to the key, open with it', public: 'JWK' },
   { type: 'ed25519', what: 'sign, verify', public: 'JWK / JWKS' },
   { type: 'hmac-sha256', what: 'hmac', public: '—' },
+  // Post-quantum: three families with several parameter sets each (sizes in the type name).
+  { type: 'ml-kem-512/768/1024', what: 'encapsulate, decapsulate, wrap storage', public: 'raw' },
+  { type: 'ml-dsa-44/65/87', what: 'sign, verify (lattice)', public: 'raw' },
+  { type: 'slh-dsa-*', what: 'sign, verify (hash-based, slow to sign)', public: 'raw' },
 ];
 
 export function OverviewPage() {

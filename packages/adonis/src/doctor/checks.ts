@@ -172,6 +172,7 @@ export const agoraDoctorChecks: AgoraDoctorCheck[] = [
       }
       const service = runtime.service;
       const unreadable: string[] = [];
+      const unsupported: string[] = [];
       let checked = 0;
       for (const partition of (await runtime.store?.partitions()) ?? []) {
         for (const key of (await runtime.store?.listKeys(partition)) ?? []) {
@@ -186,12 +187,25 @@ export const agoraDoctorChecks: AgoraDoctorCheck[] = [
                 version.version,
                 key.type,
                 version.sealed,
+                version.publicKey,
               );
-            } catch {
-              unreadable.push(`${partition}/${key.name}@v${version.version}`);
+            } catch (error) {
+              const label = `${partition}/${key.name}@v${version.version}`;
+              // A bogus `type` on the row is a metadata problem, not a lost root key: sending the
+              // operator to restore the keyring would be actively wrong advice.
+              if ((error as { code?: string }).code === 'unsupported') unsupported.push(label);
+              else unreadable.push(label);
             }
           }
         }
+      }
+      if (unsupported.length > 0) {
+        return {
+          status: 'error',
+          message: `${unsupported.length} of ${checked} key version(s) have an unknown key type: ${unsupported.slice(0, 5).join(', ')}${unsupported.length > 5 ? '…' : ''}`,
+          fix: 'Repair the `type` of these rows in `crypto_keys`: it is not one of the key types this version of the library knows, so their material cannot be interpreted.',
+          docs: `${DOCS}/keys`,
+        };
       }
       if (unreadable.length > 0) {
         return {
