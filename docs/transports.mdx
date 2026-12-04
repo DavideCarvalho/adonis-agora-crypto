@@ -48,7 +48,7 @@ That also means the broker never replaces the API: it is an extra consumer next 
 | Driver | Call channel | Peer |
 | --- | --- | --- |
 | `transports.http({ url, fetch?, timeoutMs? })` (default) | request/response over `POST /_crypto/v1/transport` | none (global `fetch`; `fetch` lets you add mTLS, a proxy or the crypto envelope) |
-| `transports.redis({ connection, prefix?, timeoutMs? })` | request on `<prefix>:requests`, reply on `<prefix>:reply:<id>` | `@adonisjs/redis` (or any ioredis-shaped connection); Redis **6.0+** |
+| `transports.redis({ connection, prefix?, timeoutMs? })` | request on `<prefix>:requests`, reply on `<prefix>:reply:<id>` | `@adonisjs/redis` (or any ioredis-shaped connection); any Redis |
 | `transports.bullmq({ connection, queueName?, prefix?, timeoutMs? })` | native reply: `job.waitUntilFinished(queueEvents)` returns the worker's result | `bullmq` (loaded lazily) |
 | `transports.queue({ connection, dispatch, consume, prefix?, timeoutMs? })` | request via `@adonisjs/queue`, reply on Redis (`<prefix>:reply:<id>`) — the queue has no await-result | `@adonisjs/queue` |
 | `transports.durable({ engine \| gateway, workflow?, timeoutMs? })` | native reply: `start('crypto.call', …)` resolves with the run result | `@adonis-agora/durable` (injected) |
@@ -56,10 +56,16 @@ That also means the broker never replaces the API: it is an extra consumer next 
 Both carry the same envelope (`v`, `id`, `operation`, `input`, `token`, `issuedAt`), so switching
 drivers is a config change, not a code change.
 
-The Redis driver needs **Redis 6.0 or newer**. Its serve loop blocks in `BRPOP` with a fractional
-timeout (100 ms) so `stop()` does not sit out a whole second on shutdown; Redis 5.0 parses that
-timeout as an integer and rejects a fraction. Redis 6 was released in 2020 and is the oldest line
-still receiving security fixes upstream.
+The Redis driver runs on any Redis, with a different shutdown cost per version. Its serve loop blocks
+in `BRPOP` so it does not spin, and on shutdown `stop()` has to wait that block out:
+
+- **Redis 6.0+** takes a fractional timeout, so the loop parks for 100 ms and `stop()` costs ~200 ms.
+- **Redis 5.x** parses the timeout as an integer and rejects a fraction, so the loop parks for a full
+  second and `stop()` costs ~1 s — the behaviour 1.1.x had, on the servers 1.1.x supported.
+
+The driver asks the server once, on its first park, rather than reading a version string: a proxy or
+a fork that accepts the fraction gets the fast path, and only a server that actually refuses it pays
+the second. Nothing fails on Redis 5, and the platform floor does not move inside a minor.
 
 ### Reply per driver
 
