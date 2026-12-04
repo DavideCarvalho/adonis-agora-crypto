@@ -3,14 +3,14 @@
 ---
 
 **Faster shutdown for the Redis transport.** The serve loop parked in `brpop` for a full second, and
-`stop()` could only return once that block expired, so shutting a Redis-backed transport down cost a
-second of waiting for nothing — a deploy's SIGTERM paid it too.
+`brpop` cannot be cancelled, so `stop()` could only return once that block expired: every shutdown of
+a Redis-backed transport waited a second for nothing, and a deploy's `SIGTERM` paid it per transport.
+The block is now 100 ms. Measured against a real Redis 7.4: shutdown went from ~1070 ms to ~190 ms,
+with the request round trip unchanged (~20 ms either way, because a parked loop is woken by the push).
 
-The loop now also parks on a `wake` list, and `stop()` pushes a token there, so the block returns at
-once instead of after the timeout. The token is also how the loop tells a wake-up apart from a real
-request. Measured against a real Redis 7.4: shutdown went from ~1070 ms to ~200 ms, and the request
-round trip is unchanged (~20 ms either way).
-
-The parking timeout stays at one whole second on purpose: Redis 5.0 parsed `BRPOP`'s timeout as an
-integer and rejects a fraction, and only 6.0 accepted floats, so a fractional value would have fixed
-the shutdown by breaking anyone on 5.x. `wake` needs no version.
+The parking timeout stays fractional deliberately, which needs **Redis 6.0+**: 5.0 parsed `BRPOP`'s
+timeout as an integer and rejects a fraction, and only 6.0 accepted floats. `docs/transports.mdx`
+records that floor. Two alternatives were measured and rejected, and are noted in the source so they
+are not retried: signalling `stop()` through a wake list fails because the push goes out on the very
+connection parked in the blocking read, and racing the parked call against a promise loses messages
+that arrive while the race is abandoned, since the abandoned call still consumes them.

@@ -23,11 +23,18 @@ export interface RedisTransportOptions {
 }
 
 /**
- * How long the serve loop parks in `brpop`. `brpop` cannot be cancelled, so this is the upper bound
- * on how long `stop()` waits for the loop to exit; 1s per transport per shutdown is a second a
- * deploy's SIGTERM spends doing nothing. A fraction is only understood by Redis 6.0+ (5.0 parsed the
- * timeout as an integer), which is why `docs` records 6.0 as the floor for this transport rather
- * than leaving it implicit.
+ * How long the serve loop parks in `brpop`.
+ *
+ * `brpop` cannot be cancelled, so this block is what `stop()` must wait out: at one second, every
+ * shutdown of a Redis-backed transport spent a second doing nothing, and a deploy's SIGTERM paid it
+ * per transport. 100ms takes the measured shutdown from ~1070ms to ~190ms against a real Redis 7.4.
+ *
+ * A fraction needs Redis 6.0+ (5.0 parsed the timeout as an integer and rejects it), and `docs`
+ * states that floor rather than leaving it implicit. Two other fixes were tried and rejected:
+ * signalling from `stop()` by pushing to a wake list does not work, because the push goes out on the
+ * very connection parked in the blocking read and never reaches the server; and racing the parked
+ * call against a promise settled by `stop()` loses any message that arrives while the race is
+ * abandoned, because the abandoned call still consumes it. Both look correct until measured.
  */
 const SERVE_BLOCK_SECONDS = 0.1;
 
