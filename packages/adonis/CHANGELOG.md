@@ -1,5 +1,45 @@
 # @adonis-agora/crypto
 
+## 1.2.0
+
+### Minor Changes
+
+- [#52](https://github.com/DavideCarvalho/adonis-agora-crypto/pull/52) [`3bfbdc8`](https://github.com/DavideCarvalho/adonis-agora-crypto/commit/3bfbdc8d5f154cb6dbd8f447a5b8c4ed603b17c2) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - **Post-quantum cryptography.** Adds the 18 NIST-standardized key types — ML-KEM (FIPS 203), ML-DSA
+  (FIPS 204) and SLH-DSA (FIPS 205) — with `encapsulate`/`decapsulate` operations and versioned
+  `agora:kct1:` ciphertexts, PQ `sign`/`verify` with `agora:sig2:`, and `rewrap({ toKey })` for
+  migrating ciphertexts between algorithms (including classical ↔ PQ) without returning the plaintext.
+  A cross-key rewrap takes `aad` for the source and an optional `toAad` to rebind the destination.
+  
+  The React package gains browser PQ keys via `@noble/post-quantum`: `generatePqKeyPairPq`,
+  `pqKeyPairFromSeed`, `publicPqKey`, `sealPqTo`/`openPqWith` with `agora:pk2:` (ML-KEM + HKDF-SHA256
+  + AES-256-GCM), and `signPq`/`verifyPq`. Interop with the server is tested in both directions for all
+  18 variants.
+  
+  Existing key types, envelopes (`agora:ct1:`, `agora:pk1:`, `agora:sig1:`) and JWKS are unchanged;
+  the frozen crypto kit is untouched. PQ public halves are raw base64url, never JWKS entries, and the
+  server always derives them from sealed material rather than trusting a stored column.
+  
+  Note for anyone importing server PQ material in the browser: only the private blob's length is
+  checked, so key material must stay labelled by algorithm. A same-length blob from another family
+  yields a different key, and arbitrary bytes as an SLH-DSA key sign but never verify.
+
+### Patch Changes
+
+- [#52](https://github.com/DavideCarvalho/adonis-agora-crypto/pull/52) [`3bfbdc8`](https://github.com/DavideCarvalho/adonis-agora-crypto/commit/3bfbdc8d5f154cb6dbd8f447a5b8c4ed603b17c2) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - **Faster shutdown for the Redis transport.** The serve loop parked in `brpop` for a full second, and
+  `brpop` cannot be cancelled, so `stop()` could only return once that block expired: every shutdown of
+  a Redis-backed transport waited a second for nothing, and a deploy's `SIGTERM` paid it per transport.
+  The block is now 100 ms. Measured against a real Redis 7.4: shutdown went from ~1070 ms to ~190 ms,
+  with the request round trip unchanged (~20 ms either way, because a parked loop is woken by the push).
+  
+  The parking timeout stays fractional deliberately, which needs **Redis 6.0+**: 5.0 parsed `BRPOP`'s
+  timeout as an integer and rejects a fraction, and only 6.0 accepted floats. `docs/transports.mdx`
+  records that floor. Two alternatives were measured and rejected, and are noted in the source so they
+  are not retried: signalling `stop()` through a wake list fails because the push goes out on the very
+  connection parked in the blocking read, and racing the parked call against a promise loses messages
+  that arrive while the race is abandoned, since the abandoned call still consumes them.
+- Updated dependencies [[`3bfbdc8`](https://github.com/DavideCarvalho/adonis-agora-crypto/commit/3bfbdc8d5f154cb6dbd8f447a5b8c4ed603b17c2)]:
+  - @adonis-agora/crypto-core@1.1.0
+
 ## 1.1.3
 
 ### Patch Changes
