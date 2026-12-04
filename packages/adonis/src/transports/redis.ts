@@ -29,14 +29,55 @@ export interface RedisTransportOptions {
  * shutdown of a Redis-backed transport spent a second doing nothing, and a deploy's SIGTERM paid it
  * per transport. 100ms takes the measured shutdown from ~1070ms to ~190ms against a real Redis 7.4.
  *
- * A fraction needs Redis 6.0+ (5.0 parsed the timeout as an integer and rejects it), and `docs`
- * states that floor rather than leaving it implicit. Two other fixes were tried and rejected:
- * signalling from `stop()` by pushing to a wake list does not work, because the push goes out on the
- * very connection parked in the blocking read and never reaches the server; and racing the parked
- * call against a promise settled by `stop()` loses any message that arrives while the race is
- * abandoned, because the abandoned call still consumes it. Both look correct until measured.
+ * A fraction needs Redis 6.0+ (5.0 parsed the timeout as an integer and rejects it), and requiring
+ * 6.0 would break a deployment 1.1.x served: an upgrade inside a minor must not move the platform
+ * floor. So the driver asks the server once, on its first park, and falls back to a whole second on a
+ * server that refuses the fraction — the old cost, on the old server, and nothing worse. The probe is
+ * a real `brpop`, not `INFO`, so a proxy or a fork that accepts the syntax is believed over a version
+ * string, and a refused call leaves the connection usable (measured: it does).
+ *
+ * Two other fixes were tried and rejected: signalling from `stop()` by pushing to a wake list does
+ * not work, because the push goes out on the very connection parked in the blocking read and never
+ * reaches the server; and racing the parked call against a promise settled by `stop()` loses any
+ * message that arrives while the race is abandoned, because the abandoned call still consumes it.
+ * Both look correct until measured.
  */
 const SERVE_BLOCK_SECONDS = 0.1;
+
+/** The probe pops from a list nothing writes to, so it can never swallow a real request. */
+const probeKeyFor = (requests: string) => `${requests}:probe`;
+
+/** Redis 5's wording for a timeout it will not parse. A different failure is not a version answer. */
+const isFractionRejected = (error: unknown) =>
+  /not an integer or out of range/i.test((error as Error)?.message ?? '');
+
+/**
+ * The block the serve loop actually parks in: the fractional one when the server takes it, a whole
+ * second otherwise. Cached per connection, because the answer cannot change under a running server
+ * and the probe costs one rejected round trip on Redis 5.
+ *
+ * The probe is a real `brpop` (not `INFO`), so a proxy or a fork that accepts the syntax is believed
+ * over a version string. A refused call leaves the connection usable — measured against Redis 5.0.14,
+ * which answers the error in 1ms and then serves `SET`/`BRPOP` normally.
+ */
+async function serveBlockFor(connection: RedisLike, requests: string): Promise<number> {
+  const remembered = probeCache.get(connection);
+  if (remembered !== undefined) return remembered;
+
+  let block: number = 1;
+  try {
+    await connection.brpop([probeKeyFor(requests)], SERVE_BLOCK_SECONDS);
+    block = SERVE_BLOCK_SECONDS;
+  } catch (error) {
+    // A network blip is not a version verdict: only Redis 5's refusal downgrades the block.
+    if (!isFractionRejected(error)) throw error;
+    block = 1;
+  }
+  probeCache.set(connection, block);
+  return block;
+}
+
+const probeCache = new WeakMap<RedisLike, number>();
 
 const keys = (prefix: string) => ({
   requests: `${prefix}:requests`,
@@ -89,8 +130,9 @@ function buildRedisTransport(options: RedisTransportOptions): BrokerDriver {
     async serve(handler, serve = {}) {
       let running = true;
       const loop = (async () => {
+        const block = await serveBlockFor(options.connection, k.requests);
         while (running) {
-          const popped = await options.connection.brpop([k.requests], SERVE_BLOCK_SECONDS);
+          const popped = await options.connection.brpop([k.requests], block);
           if (popped === null) continue;
           let message: unknown;
           try {

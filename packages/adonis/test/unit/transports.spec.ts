@@ -202,6 +202,40 @@ describe('tenant transports', () => {
     await stop();
   });
 
+  it('serves on a Redis 5 connection that rejects a fractional block', async () => {
+    // Redis 5 parses a BRPOP timeout as an integer and rejects a fraction with
+    // "timeout is not an integer or out of range". The fast shutdown block must not turn that into a
+    // boot failure: 1.1.x ran on Redis 5, so needing 6.0 would be a breaking change in a minor.
+    const { crypto } = await controlPlane();
+    const redis = memoryRedis();
+    const integerOnly = {
+      ...redis,
+      async brpop(keys: string[], timeoutSeconds: number) {
+        if (!Number.isInteger(timeoutSeconds)) {
+          throw new Error('ERR timeout is not an integer or out of range');
+        }
+        return redis.brpop(keys, timeoutSeconds);
+      },
+    };
+
+    const rpc = createCryptoRpc({ service: crypto.service, verifyTenant, dedupe: createDedupe() });
+    const stop = await serveBroker(
+      redisTransport({ connection: integerOnly, timeoutMs: 2000 }),
+      rpc,
+    );
+    const beta = brokerTransport(
+      redisTransport({ connection: integerOnly, timeoutMs: 2000 }),
+      2000,
+    );
+
+    // A real round trip proves the loop survived the rejected fractional call and is serving.
+    await expect(
+      beta.call({ operation: 'whoami', input: {}, token: 'beta-token' }),
+    ).resolves.toMatchObject({ partition: 'beta' });
+
+    await stop();
+  });
+
   it('shuts down without sitting out the blocking pop', async () => {
     // The serve loop parks in a blocking `brpop`, which cannot be cancelled: the only thing that
     // ends the wait is the timeout. A one-second block therefore made every shutdown cost a
