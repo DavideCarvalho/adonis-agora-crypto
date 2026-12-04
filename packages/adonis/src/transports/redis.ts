@@ -22,6 +22,15 @@ export interface RedisTransportOptions {
   timeoutMs?: number;
 }
 
+/**
+ * How long the serve loop parks in `brpop`. `brpop` cannot be cancelled, so this is the upper bound
+ * on how long `stop()` waits for the loop to exit; 1s per transport per shutdown is a second a
+ * deploy's SIGTERM spends doing nothing. A fraction is only understood by Redis 6.0+ (5.0 parsed the
+ * timeout as an integer), which is why `docs` records 6.0 as the floor for this transport rather
+ * than leaving it implicit.
+ */
+const SERVE_BLOCK_SECONDS = 0.1;
+
 const keys = (prefix: string) => ({
   requests: `${prefix}:requests`,
   reply: (id: string) => `${prefix}:reply:${id}`,
@@ -74,7 +83,7 @@ function buildRedisTransport(options: RedisTransportOptions): BrokerDriver {
       let running = true;
       const loop = (async () => {
         while (running) {
-          const popped = await options.connection.brpop([k.requests], 1);
+          const popped = await options.connection.brpop([k.requests], SERVE_BLOCK_SECONDS);
           if (popped === null) continue;
           let message: unknown;
           try {
