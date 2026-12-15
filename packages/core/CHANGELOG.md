@@ -1,5 +1,11 @@
 # @adonis-agora/crypto-core
 
+## 1.1.1
+
+### Patch Changes
+
+- [#54](https://github.com/DavideCarvalho/adonis-agora-crypto/pull/54) [`4491b64`](https://github.com/DavideCarvalho/adonis-agora-crypto/commit/4491b649909ddbe44df69131c8ac2f610e8dac39) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - chore(deps): refresh dependency versions within patch/minor ranges.
+
 ## 1.1.0
 
 ### Minor Changes
