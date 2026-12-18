@@ -71,6 +71,7 @@ import { resolveTenantFields, tenantMissingMessage } from '../src/topology/tenan
 import { resolveTenantVerifier } from '../src/topology/verify.js';
 import { asCryptoTransport, serveBroker } from '../src/transports/broker.js';
 import { createCryptoRpc } from '../src/transports/rpc.js';
+import { bindTenantEndpoint } from '../src/transports/socket.js';
 
 declare module '@adonisjs/core/types' {
   interface ContainerBindings {
@@ -163,6 +164,7 @@ export default class CryptoProvider {
       ...(tenant.timeoutMs !== undefined ? { timeoutMs: tenant.timeoutMs } : {}),
       ...(tenant.retries !== undefined ? { retries: tenant.retries } : {}),
     });
+    if (tenant.transport) bindTenantEndpoint(tenant.transport, { url, token });
     const transport = tenant.transport ? asCryptoTransport(tenant.transport) : undefined;
     const operations = transport ? transportOperations(transport, token) : remoteOperations(client);
     let lastCheckAt: string | undefined;
@@ -202,6 +204,12 @@ export default class CryptoProvider {
         ...(lastError !== undefined ? { lastError } : {}),
       }),
     };
+    const closeTransport = (tenant.transport as { close?: () => unknown } | undefined)?.close;
+    if (typeof closeTransport === 'function') {
+      runtime.stopTransport = async () => {
+        await closeTransport.call(tenant.transport);
+      };
+    }
     this.#runtime = runtime;
     setRuntime(runtime);
     return runtime;
@@ -280,6 +288,7 @@ export default class CryptoProvider {
               logger.warn(
                 `[@adonis-agora/crypto] dead-lettered a ${config.transport!.name} message: ${reason}`,
               ),
+            container: this.app.container,
           },
         );
         logger.info(`[@adonis-agora/crypto] consuming the ${config.transport!.name} transport`);

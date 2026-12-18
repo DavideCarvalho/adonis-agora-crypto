@@ -217,7 +217,9 @@ export {
 export {
   asCryptoTransport,
   type BrokerDriver,
+  type BrokerServeOptions,
   brokerTransport,
+  type ContainerLike,
   isBrokerDriver,
   serveBroker,
 } from './transports/broker.js';
@@ -231,3 +233,18 @@ export {
   durableTransport,
 } from './transports/durable.js';
 export { type Transports, transports } from './transports/index.js';
+export {
+  type BaseChannelModule,
+  bindTenantEndpoint,
+  type ChannelRouterLike,
+  type SocketBrokerDriver,
+  type SocketChannelAck,
+  type SocketClientChannelLike,
+  type SocketClientLike,
+  type SocketClientModule,
+  type SocketClientOptions,
+  type SocketDecoratorsModule,
+  type SocketTransportOptions,
+  socketTransport,
+  type TenantSocketEndpoint,
+} from './transports/socket.js';

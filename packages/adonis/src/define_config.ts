@@ -331,8 +331,8 @@ export interface TenantTopologyConfig extends BaseConfig {
     checkOnBoot?: boolean;
     /**
      * How this app reaches the control plane. Default `transports.http({ url })`. Any driver from
-     * `transports` works — a broker (`transports.redis(...)`, `transports.durable(...)`) is adapted
-     * with the shared envelope, with a documented latency.
+     * `transports` works — a broker (`transports.redis(...)`, `transports.durable(...)`,
+     * `transports.socket()`) is adapted with the shared envelope, with a documented latency.
      */
     transport?: CryptoTransport | BrokerDriver;
   };

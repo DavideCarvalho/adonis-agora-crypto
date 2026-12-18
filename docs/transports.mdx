@@ -1,6 +1,6 @@
 ---
 title: Transports
-description: How a tenant reaches the control plane — HTTP by default, Redis, BullMQ, the Adonis queue or a durable workflow, and what every driver guarantees.
+description: How a tenant reaches the control plane — HTTP by default, Redis, BullMQ, the Adonis queue, a durable workflow or a WebSocket channel, and what every driver guarantees.
 icon: Waypoints
 ---
 
@@ -52,9 +52,10 @@ That also means the broker never replaces the API: it is an extra consumer next 
 | `transports.bullmq({ connection, queueName?, prefix?, timeoutMs? })` | native reply: `job.waitUntilFinished(queueEvents)` returns the worker's result | `bullmq` (loaded lazily) |
 | `transports.queue({ connection, dispatch, consume, prefix?, timeoutMs? })` | request via `@adonisjs/queue`, reply on Redis (`<prefix>:reply:<id>`) — the queue has no await-result | `@adonisjs/queue` |
 | `transports.durable({ engine \| gateway, workflow?, timeoutMs? })` | native reply: `start('crypto.call', …)` resolves with the run result | `@adonis-agora/durable` (injected) |
+| `transports.socket({ url?, path?, channel?, event?, middleware?, timeoutMs? })` | request on a `@adonisjs/socket` channel event, reply via `sendRequest` ack | `@adonisjs/socket` (optional, both sides: `provider` on the control plane, `client` on the tenant) |
 
-Both carry the same envelope (`v`, `id`, `operation`, `input`, `token`, `issuedAt`), so switching
-drivers is a config change, not a code change.
+Every driver carries the same envelope (`v`, `id`, `operation`, `input`, `token`, `issuedAt`), so
+switching drivers is a config change, not a code change.
 
 The Redis driver runs on any Redis, with a different shutdown cost per version. Its serve loop blocks
 in `BRPOP` so it does not spin, and on shutdown `stop()` has to wait that block out:
@@ -135,6 +136,63 @@ It refuses to run on a tenant (`topology: 'tenant'` has no service and no verifi
 The workflow is registered by name (`crypto.call`), so the server does not need `transport` in its
 config for this driver: no broker is consumed, the engine is the consumer.
 
+## Socket as the call channel
+
+`transports.socket()` carries the call over an `@adonisjs/socket` v1 channel: the tenant opens one
+socket client to the control plane, subscribes to `crypto/transport` and sends each envelope with a
+request/reply ack. The control plane registers a channel class on its socket router; the channel's
+`@onMessage('crypto:call')` handler runs the same verify → dedupe → run path as every other driver.
+Like the other brokers it sits next to the HTTP API, which stays mounted.
+
+```ts title="config/crypto.ts (the control plane)"
+import { defineConfig, transports } from '@adonis-agora/crypto'
+
+export default defineConfig({
+  topology: 'control-plane',
+  verifyTenant,
+  transport: transports.socket({
+    // channel: 'crypto/transport', event: 'crypto:call', middleware: [...]
+  }),
+})
+```
+
+The control plane must have `@adonisjs/socket` installed and `@adonisjs/socket/provider` registered
+(`config/socket.ts`); the crypto provider resolves `socket.router` from the container and registers
+its channel on boot. Registering the same channel pattern twice is an error.
+
+```ts title="config/crypto.ts (the tenant)"
+import { defineConfig, transports } from '@adonis-agora/crypto'
+
+export default defineConfig({
+  topology: 'tenant',
+  tenant: {
+    // url, token and partition: from authkit-client's `service`, or set them here
+    transport: transports.socket({
+      // url: derived from tenant.url; path defaults to /socket
+      timeoutMs: 10_000,
+    }),
+  },
+})
+```
+
+Install `@adonisjs/socket` on the tenant too (it is an optional peer; the driver loads
+`@adonisjs/socket/client` lazily only when selected). The handshake carries the token as `?token=` for
+`websocket.authenticate` when configured, and the envelope still carries the token so `verifyTenant`
+runs on every message. A dropped connection is reconnected lazily on the next call with a fresh
+handshake token.
+
+```ts title="config/socket.ts (the control plane, optional authentication)"
+import { defineConfig } from '@adonisjs/socket'
+
+export default defineConfig({
+  websocket: {
+    authenticate: async (ctx) => {
+      // read ctx.httpContext.request.qs().token and return the tenant, or false
+    },
+  },
+})
+```
+
 ## What every driver guarantees
 
 - **The token travels on every message**, and the control plane runs `verifyTenant` on each one. A
@@ -148,7 +206,8 @@ config for this driver: no broker is consumed, the engine is the consumer.
 - **Timeouts**: the caller's `timeoutMs` (default 10s); a broker that loses the reply surfaces
   `TransportError('timeout')`, never a silent hang.
 - **Dead-letter**: a malformed or oversized message is not retried forever — it goes to the
-  driver's dead-letter (`<prefix>:dead` for Redis) with the reason.
+  driver's dead-letter (`<prefix>:dead` for Redis; the provider logs a warning for socket, BullMQ
+  keeps the failed job) with the reason.
 - **Audit**: the operation goes through the same service, so the crypto audit records the key,
   version, actor (the token's `clientId`) and result as with HTTP.
 
@@ -159,6 +218,9 @@ milliseconds when the broker is remote, **on top of** the operation. A crypto op
 that on every request, so keep HTTP for latency-sensitive paths and use a broker when the crypto
 server must not expose a public endpoint (or the call must survive a restart of the caller). Batch
 where the API allows it (`encryptBatch`) to amortise the hop.
+
+Socket is a direct WebSocket round trip, so it behaves closer to HTTP than to a queue when the
+connection is already open; the first call pays connect + subscribe.
 
 Durable is the slowest of the four: a call is a workflow turn (dispatch, execute, checkpoint, reply),
 so budget hundreds of milliseconds to seconds and give it its own `timeoutMs` (default 15s). It pays

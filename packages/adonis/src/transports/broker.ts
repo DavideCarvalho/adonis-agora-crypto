@@ -8,6 +8,18 @@ import {
 } from '@adonis-agora/crypto-core';
 import type { CryptoRpc } from './rpc.js';
 
+/** The slice of the AdonisJS container a broker needs to resolve an optional-peer binding. */
+export interface ContainerLike {
+  make(binding: string): Promise<unknown>;
+  hasBinding?(binding: string): boolean;
+}
+
+export interface BrokerServeOptions {
+  deadLetter?: (message: unknown, reason: string) => Promise<void>;
+  /** The app container: lets a driver resolve an optional peer binding (e.g. `socket.router`). */
+  container?: ContainerLike;
+}
+
 /**
  * A broker that can carry a request and its reply. Every non-HTTP driver implements this: the
  * envelope, the token, the dedupe and the limits are the same, only the substrate changes.
@@ -19,7 +31,7 @@ export interface BrokerDriver {
   /** Consumes requests until the returned stop function is called. */
   serve(
     handler: (message: unknown) => Promise<TransportReplyMessage | null>,
-    options?: { deadLetter?: (message: unknown, reason: string) => Promise<void> },
+    options?: BrokerServeOptions,
   ): Promise<() => Promise<void>>;
 }
 
@@ -73,7 +85,7 @@ export function asCryptoTransport(value: CryptoTransport | BrokerDriver): Crypto
 export async function serveBroker(
   driver: BrokerDriver,
   rpc: CryptoRpc,
-  options: { deadLetter?: (message: unknown, reason: string) => Promise<void> } = {},
+  options: BrokerServeOptions = {},
 ): Promise<() => Promise<void>> {
   return driver.serve(async (message) => {
     if (rpc.isPoison(message)) {

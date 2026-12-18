@@ -3,6 +3,7 @@ import { durableTransport } from './durable.js';
 import { httpTransport } from './http.js';
 import { queueTransport } from './queue.js';
 import { redisTransport } from './redis.js';
+import { socketTransport } from './socket.js';
 
 /**
  * How a tenant reaches the control plane. `http` is the default and needs no configuration.
@@ -14,6 +15,7 @@ import { redisTransport } from './redis.js';
  * | `bullmq({ connection })` | ✅ `job.waitUntilFinished` (native reply) | `bullmq` |
  * | `queue({ connection, dispatch, consume })` | ⚠️ reply on Redis (`@adonisjs/queue` has no await-result) | `@adonisjs/queue` |
  * | `durable({ engine })` / `durable({ gateway })` | ✅ `start('crypto.call', …)` awaits the run result | `@adonis-agora/durable` (injected) |
+ * | `socket({ url?, path?, channel?, middleware? })` | ✅ `sendRequest` over a `@adonisjs/socket` channel (ack reply) | `@adonisjs/socket` (optional, both sides) |
  *
  * Every driver carries the same envelope and the same server-side handler; only the substrate
  * changes. A broker driver (`http` is already a transport) is wrapped by `brokerTransport` for
@@ -25,10 +27,17 @@ export const transports = {
   bullmq: bullmqTransport,
   queue: queueTransport,
   durable: durableTransport,
+  socket: socketTransport,
 } as const;
 
 export type Transports = typeof transports;
-export { type BrokerDriver, brokerTransport, serveBroker } from './broker.js';
+export {
+  type BrokerDriver,
+  type BrokerServeOptions,
+  brokerTransport,
+  type ContainerLike,
+  serveBroker,
+} from './broker.js';
 export { type BullmqTransportOptions, bullmqTransport } from './bullmq.js';
 export { type HandleTransportCallOptions, handleTransportCall } from './call.js';
 export {
@@ -48,3 +57,18 @@ export {
   redisTransport,
 } from './redis.js';
 export { type CryptoRpc, type CryptoRpcOptions, createCryptoRpc } from './rpc.js';
+export {
+  type BaseChannelModule,
+  bindTenantEndpoint,
+  type ChannelRouterLike,
+  type SocketBrokerDriver,
+  type SocketChannelAck,
+  type SocketClientChannelLike,
+  type SocketClientLike,
+  type SocketClientModule,
+  type SocketClientOptions,
+  type SocketDecoratorsModule,
+  type SocketTransportOptions,
+  socketTransport,
+  type TenantSocketEndpoint,
+} from './socket.js';

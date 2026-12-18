@@ -45,7 +45,7 @@ export interface CryptoRuntime {
   };
   /** The same calls everywhere: in-process on a server, over HTTP or a broker on a tenant. */
   operations: CryptoOperations;
-  /** Set when the control plane consumes a broker: shuts its consumer down. */
+  /** Set when the control plane consumes a broker or the tenant holds a socket: shuts it down. */
   stopTransport?: () => Promise<void>;
   /** The control plane's tenant verifier, so an out-of-band channel (durable workflow) can use it. */
   verifyTenant?: TenantVerifier;
