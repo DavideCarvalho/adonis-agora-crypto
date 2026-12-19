@@ -893,7 +893,7 @@ export async function buildFederatedCryptoApp(
 /** The configured other apps of one console, each built once on first use. */
 export class FederatedCryptoApps {
   readonly #specs: Record<string, FederatedCryptoAppConfig>;
-  readonly #deps: Parameters<typeof buildFederatedCryptoApp>[2];
+  #deps: Parameters<typeof buildFederatedCryptoApp>[2];
   readonly #built = new Map<string, Promise<FederatedCryptoApp>>();
 
   constructor(
@@ -902,6 +902,12 @@ export class FederatedCryptoApps {
   ) {
     this.#specs = specs;
     this.#deps = deps;
+  }
+
+  /** Closes the apps built with the old service so the next use builds them with the new one. */
+  async reload(service: CryptoService): Promise<void> {
+    await this.close();
+    this.#deps = { ...this.#deps, service };
   }
 
   get ids(): string[] {

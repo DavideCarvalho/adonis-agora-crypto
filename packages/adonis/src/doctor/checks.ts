@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { CRYPTO_RESOURCE, createCryptoClient } from '@adonis-agora/crypto-core';
+import { configProvider } from '@adonisjs/core';
 import type { ApplicationService } from '@adonisjs/core/types';
 import { openMaterial } from '../crypto/material.js';
 import { materialStatus } from '../crypto/reseal.js';
@@ -28,17 +29,21 @@ import type { AgoraDoctorCheck, AgoraDoctorResult } from './agora_doctor.js';
 
 const DOCS = 'https://davidecarvalho.github.io/agora/docs/crypto';
 
-function configOf(app: ApplicationService): CryptoConfig | null {
+async function configOf(app: ApplicationService): Promise<CryptoConfig | null> {
   // `node ace agora:doctor --no-boot` never loads the app's config: every check must skip, not throw.
   try {
-    return app.config?.get?.<CryptoConfig>('crypto') ?? null;
+    const raw = app.config?.get?.<unknown>('crypto');
+    if (!raw) return null;
+    const resolved = ((await configProvider.resolve<CryptoConfig>(app, raw)) ??
+      (raw as CryptoConfig)) as CryptoConfig;
+    return resolved ?? null;
   } catch {
     return null;
   }
 }
 
-function tenantConfig(app: ApplicationService): TenantTopologyConfig | null {
-  const config = configOf(app);
+async function tenantConfig(app: ApplicationService): Promise<TenantTopologyConfig | null> {
+  const config = await configOf(app);
   return config?.topology === 'tenant' ? config : null;
 }
 
@@ -87,7 +92,7 @@ export const agoraDoctorChecks: AgoraDoctorCheck[] = [
     lib: 'crypto',
     title: 'Key material keyring',
     run: async (app): Promise<AgoraDoctorResult> => {
-      const config = configOf(app);
+      const config = await configOf(app);
       if (!config) return notBooted();
       if (config.topology === 'tenant') {
         return {
@@ -238,8 +243,8 @@ export const agoraDoctorChecks: AgoraDoctorCheck[] = [
     lib: 'crypto',
     title: 'Tenant url, token and partition',
     run: async (app): Promise<AgoraDoctorResult> => {
-      if (configOf(app) === null) return notBooted();
-      const config = tenantConfig(app);
+      if ((await configOf(app)) === null) return notBooted();
+      const config = await tenantConfig(app);
       if (!config) {
         return {
           status: 'skip',
@@ -264,8 +269,8 @@ export const agoraDoctorChecks: AgoraDoctorCheck[] = [
     title: 'Crypto server reachable and token accepted',
     cost: 'deep',
     run: async (app): Promise<AgoraDoctorResult> => {
-      if (configOf(app) === null) return notBooted();
-      const config = tenantConfig(app);
+      if ((await configOf(app)) === null) return notBooted();
+      const config = await tenantConfig(app);
       if (!config) {
         return {
           status: 'skip',
@@ -334,7 +339,7 @@ export const agoraDoctorChecks: AgoraDoctorCheck[] = [
     lib: 'crypto',
     title: 'Console gated in production',
     run: async (app): Promise<AgoraDoctorResult> => {
-      const config = configOf(app);
+      const config = await configOf(app);
       if (!config) return notBooted();
       if (config.topology === 'tenant') {
         return { status: 'skip', message: 'No console in this process.' };
@@ -360,7 +365,7 @@ export const agoraDoctorChecks: AgoraDoctorCheck[] = [
     lib: 'crypto',
     title: 'Console commands authenticated',
     run: async (app): Promise<AgoraDoctorResult | AgoraDoctorResult[]> => {
-      const config = configOf(app);
+      const config = await configOf(app);
       if (!config) return notBooted();
       if (config.topology === 'tenant') {
         return { status: 'skip', message: 'A tenant neither answers nor sends console commands.' };
@@ -412,7 +417,7 @@ export const agoraDoctorChecks: AgoraDoctorCheck[] = [
     title: 'Console command keys usable',
     cost: 'deep',
     run: async (app): Promise<AgoraDoctorResult | AgoraDoctorResult[]> => {
-      const config = configOf(app);
+      const config = await configOf(app);
       if (!config) return notBooted();
       if (config.topology === 'tenant') {
         return { status: 'skip', message: 'A tenant neither answers nor sends console commands.' };
@@ -480,7 +485,7 @@ export const agoraDoctorChecks: AgoraDoctorCheck[] = [
     lib: 'crypto',
     title: 'Encrypted columns without plaintext fallback',
     run: async (app): Promise<AgoraDoctorResult> => {
-      const config = configOf(app);
+      const config = await configOf(app);
       if (!config) return notBooted();
       if (!config.subjects) {
         return { status: 'skip', message: 'No `subjects` in config/crypto.ts.' };

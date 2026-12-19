@@ -34,20 +34,53 @@ export interface FactoryContext {
 
 export type Factory<T> = (context: FactoryContext) => T | Promise<T>;
 
+/**
+ * Describes the built-in factories so a config reload can tell a recreated `stores.lucid()` /
+ * `stores.memory()` from a changed store and keep the existing store instance when it did not
+ * change. Custom factories are compared by reference.
+ */
+const FACTORY_DESCRIPTOR = Symbol.for('@adonis-agora/crypto:factory-descriptor');
+
+function tagFactory<T>(factory: Factory<T>, descriptor: string): Factory<T> {
+  try {
+    Object.defineProperty(factory, FACTORY_DESCRIPTOR, {
+      value: descriptor,
+      enumerable: false,
+      configurable: true,
+    });
+  } catch {
+    // A frozen function: the reload falls back to reference equality.
+  }
+  return factory;
+}
+
+/** The descriptor of a built-in factory, or `undefined` for a custom one. */
+export function factoryDescriptorOf(factory: unknown): string | undefined {
+  if (typeof factory !== 'function') return undefined;
+  const value = (factory as unknown as Record<symbol, unknown>)[FACTORY_DESCRIPTOR];
+  return typeof value === 'string' ? value : undefined;
+}
+
+const memoryCryptoStore = tagFactory<CryptoStore>(() => new MemoryStore(), 'memory');
+const memoryDataKeyStore = tagFactory<DataKeyStore>(() => new MemoryDataKeyStore(), 'memory');
+
 export const stores = {
   /** Keys and the audit trail in your database (Postgres, MySQL, SQLite). The default. */
   lucid(options: { connection?: string; autoCreateSchema?: boolean } = {}): Factory<CryptoStore> {
-    return describeStackUse(
-      async (context: FactoryContext) =>
-        new LucidStore(await context.db(options.connection), {
-          autoCreateSchema: options.autoCreateSchema ?? context.autoCreateSchema,
-        }),
-      () => lucidUse(options.connection, 'keys'),
+    return tagFactory(
+      describeStackUse(
+        async (context: FactoryContext) =>
+          new LucidStore(await context.db(options.connection), {
+            autoCreateSchema: options.autoCreateSchema ?? context.autoCreateSchema,
+          }),
+        () => lucidUse(options.connection, 'keys'),
+      ),
+      `lucid:${options.connection ?? ''}:${options.autoCreateSchema ?? 'default'}`,
     );
   },
   /** In process memory: tests and local development (key material is still sealed). */
   memory(): Factory<CryptoStore> {
-    return () => new MemoryStore();
+    return memoryCryptoStore;
   },
 };
 
@@ -57,22 +90,25 @@ export const dataKeyStores = {
   lucid(
     options: { connection?: string; autoCreateSchema?: boolean; schema?: string } = {},
   ): Factory<DataKeyStore> {
-    return describeStackUse(
-      async (context: FactoryContext) =>
-        new LucidDataKeyStore(
-          context.dbResolver
-            ? await context.dbResolver(options.connection, options.schema)
-            : await context.db(options.connection, options.schema),
-          {
-            autoCreateSchema: options.autoCreateSchema ?? context.autoCreateSchema,
-          },
-        ),
-      () => lucidUse(options.connection, 'data keys'),
+    return tagFactory(
+      describeStackUse(
+        async (context: FactoryContext) =>
+          new LucidDataKeyStore(
+            context.dbResolver
+              ? await context.dbResolver(options.connection, options.schema)
+              : await context.db(options.connection, options.schema),
+            {
+              autoCreateSchema: options.autoCreateSchema ?? context.autoCreateSchema,
+            },
+          ),
+        () => lucidUse(options.connection, 'data keys'),
+      ),
+      `lucid:${options.connection ?? ''}:${options.autoCreateSchema ?? 'default'}:${options.schema ?? ''}`,
     );
   },
   /** In process memory: tests and local development. */
   memory(): Factory<DataKeyStore> {
-    return () => new MemoryDataKeyStore();
+    return memoryDataKeyStore;
   },
 };
 

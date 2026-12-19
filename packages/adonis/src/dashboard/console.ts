@@ -86,7 +86,7 @@ export class CryptoConsole {
   readonly #access = new WeakMap<HttpContext, 'read' | 'write'>();
   #warned = false;
 
-  constructor(private readonly options: CryptoConsoleOptions) {
+  constructor(private options: CryptoConsoleOptions) {
     this.#authorize = options.config.authorize
       ? resolveConsoleAuthorize(options.config.authorize)
       : async (_ctx) => {
@@ -115,6 +115,16 @@ export class CryptoConsole {
 
   get config(): ResolvedConsoleConfig {
     return this.options.config;
+  }
+
+  /** Uses the reloaded runtime service and partition; the console's routes/config stay at boot. */
+  reload(service: CryptoService, defaultPartition?: string): void {
+    const { defaultPartition: _previous, ...rest } = this.options;
+    this.options = {
+      ...rest,
+      service,
+      ...(defaultPartition ? { defaultPartition } : {}),
+    };
   }
 
   register(router: RouterLike): void {

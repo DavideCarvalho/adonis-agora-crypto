@@ -4,6 +4,7 @@ import {
   createCryptoClient,
   type EnvelopeCipher,
 } from '@adonis-agora/crypto-core';
+import { configProvider } from '@adonisjs/core';
 import type { HttpContext } from '@adonisjs/core/http';
 import type { ApplicationService } from '@adonisjs/core/types';
 import { createCryptoKeyring, type EncrypterLike, type Keyring } from '../src/crypto/keyring.js';
@@ -24,7 +25,9 @@ import {
   type CryptoConfig,
   type CryptoKeyringConfig,
   dataKeyStores,
+  defineConfig,
   type FactoryContext,
+  factoryDescriptorOf,
   type StandaloneConfig,
   stores,
   type TenantTopologyConfig,
@@ -34,6 +37,7 @@ import { registerDoctorChecks } from '../src/doctor/agora_doctor.js';
 import { agoraDoctorChecks } from '../src/doctor/checks.js';
 import {
   CONSOLE_COMMAND_KEY,
+  type CryptoConsoleCommandHandlerOptions,
   commandKeyOpener,
   cryptoConsoleCommandHandler,
   ensureConsoleCommandKey,
@@ -58,19 +62,26 @@ import {
   redisConnectionsOf,
   resolveRedisConnection,
 } from '../src/federation/redis_channel.js';
-import { CryptoApi } from '../src/http/api.js';
+import { CryptoApi, type CryptoApiOptions } from '../src/http/api.js';
 import { serviceCipher } from '../src/http/envelope.js';
 import { envelopeSkipPaths } from '../src/http/envelope_global.js';
-import { localOperations, remoteOperations, transportOperations } from '../src/operations.js';
+import {
+  type CryptoOperations,
+  localOperations,
+  remoteOperations,
+  transportOperations,
+} from '../src/operations.js';
 import type { CryptoRuntime } from '../src/runtime.js';
 import { setRuntime } from '../src/services/accessor.js';
 import { inSchema, type SqlDatabase } from '../src/sql.js';
 import type { CryptoStore } from '../src/store/store.js';
+import type { DataKeyStore } from '../src/subjects/store.js';
 import { SubjectKeys } from '../src/subjects/subject_keys.js';
 import { resolveTenantFields, tenantMissingMessage } from '../src/topology/tenant_auto.js';
-import { resolveTenantVerifier } from '../src/topology/verify.js';
-import { asCryptoTransport, serveBroker } from '../src/transports/broker.js';
-import { createCryptoRpc } from '../src/transports/rpc.js';
+import { resolveTenantVerifier, type TenantVerifier } from '../src/topology/verify.js';
+import { asCryptoTransport, type BrokerDriver, serveBroker } from '../src/transports/broker.js';
+import { reloadTransportCall } from '../src/transports/call.js';
+import { type CryptoRpc, type CryptoRpcOptions, createCryptoRpc } from '../src/transports/rpc.js';
 
 declare module '@adonisjs/core/types' {
   interface ContainerBindings {
@@ -86,6 +97,63 @@ function spaDirectory(): string {
   return fileURLToPath(new URL('../assets/spa/', import.meta.url));
 }
 
+type LoggerLike = { info(message: string): void; warn(message: string): void };
+
+interface PreparedRuntime {
+  config: CryptoConfig;
+  topology: CryptoRuntime['topology'];
+  partition: string;
+  operations: CryptoOperations;
+  operationsFor: CryptoRuntime['operationsFor'];
+  status: CryptoRuntime['status'];
+  store?: CryptoStore;
+  service?: CryptoService;
+  api?: CryptoApi;
+  apiReload?: CryptoApiOptions;
+  client?: CryptoRuntime['client'];
+  tenant?: CryptoRuntime['tenant'];
+  verifyTenant?: TenantVerifier;
+  subjects?: SubjectKeys;
+  consoleConfig?: ResolvedConsoleConfig;
+  /** A new broker consumer to start (first boot, or a changed transport driver). */
+  nextTransport?: {
+    driver: BrokerDriver;
+    rpc: CryptoRpc;
+    start: () => Promise<() => Promise<void>>;
+  };
+  /** The existing broker consumer stays up; only its RPC is pointed at the new service/verifier. */
+  reuseTransport?: {
+    rpc: CryptoRpc;
+    options: Pick<CryptoRpcOptions, 'service' | 'verifyTenant' | 'logger'>;
+  };
+}
+
+/** A stable structural fingerprint: functions are fixed at boot, so any function compares equal. */
+function fingerprint(value: unknown): string {
+  const seen = new WeakSet<object>();
+  const walk = (current: unknown): unknown => {
+    if (typeof current === 'function') return '[function]';
+    if (current === null || typeof current !== 'object') return current;
+    if (seen.has(current)) return '[circular]';
+    seen.add(current);
+    if (Array.isArray(current)) return current.map(walk);
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(current).sort()) {
+      out[key] = walk((current as Record<string, unknown>)[key]);
+    }
+    return out;
+  };
+  return JSON.stringify(walk(value));
+}
+
+/** Built-in factories keep their descriptor when recreated; custom factories compare by reference. */
+function sameFactory(previous: unknown, next: unknown): boolean {
+  if (previous === next) return true;
+  if (typeof previous !== 'function' || typeof next !== 'function') return false;
+  const descriptor = factoryDescriptorOf(previous);
+  return descriptor !== undefined && descriptor === factoryDescriptorOf(next);
+}
+
 /**
  * Builds the crypto runtime from `config/crypto.ts` and publishes it as `'agora.crypto'` and as
  * `services/main`.
@@ -95,15 +163,31 @@ function spaDirectory(): string {
  * - **tenant**: every operation goes to the server over HTTP; no key material in this process.
  * - **standalone**: the same API in process, so an app starts local and moves to a central server
  *   by changing `config/crypto.ts` only.
+ *
+ * `config/crypto.ts` may export a plain config or a `configProvider` from `@adonisjs/core`. The
+ * runtime reloads in place through `crypto.reload()` (`services/main`): the `'agora.crypto'`
+ * runtime and the `services/main` object stay the same and only config-dependent stores, clients,
+ * transports and keyrings are swapped; an invalid next config throws and leaves the previous one
+ * running.
  */
 export default class CryptoProvider {
   #runtime: CryptoRuntime | undefined;
   #building: Promise<CryptoRuntime> | undefined;
+  /** The resolved config currently applied to the runtime. */
+  #activeConfig: CryptoConfig | undefined;
+  /** The raw `config/crypto.ts` export (plain object or config provider) reload() re-resolves. */
+  #rawConfig: unknown;
+  #hasRawConfig = false;
+  #reloadQueue: Promise<void> = Promise.resolve();
   #consoleConfig: ResolvedConsoleConfig | undefined;
+  #console: CryptoConsole | undefined;
+  /** The RPC of the broker consumer currently serving another app's calls. */
+  #transportRpc: CryptoRpc | undefined;
   /** The other apps the console shows (`console.federatedApps`). */
   #federated: FederatedCryptoApps | undefined;
   /** The channel this app answers other consoles on (`consoleCommands`). */
   #consoleChannel: RedisConsoleChannel | undefined;
+  #commandHandlerOptions: CryptoConsoleCommandHandlerOptions | undefined;
 
   constructor(protected app: ApplicationService) {}
 
@@ -111,12 +195,36 @@ export default class CryptoProvider {
     this.app.container.singleton('agora.crypto', () => this.#build());
   }
 
-  #config(): CryptoConfig {
-    const config = this.app.config.get<CryptoConfig | undefined>('crypto');
-    if (!config) {
+  #raw(): unknown {
+    if (!this.#hasRawConfig) {
+      const raw = this.app.config.get<unknown>('crypto');
+      if (raw === undefined || raw === null) {
+        throw new Error('crypto/config.ts is missing (node ace configure @adonis-agora/crypto)');
+      }
+      this.#rawConfig = raw;
+      this.#hasRawConfig = true;
+    }
+    return this.#rawConfig;
+  }
+
+  /** Resolves a plain config or a `configProvider`, then runs the library's own validation. */
+  async #resolveConfig(raw: unknown = this.#raw()): Promise<CryptoConfig> {
+    if (raw === undefined || raw === null) {
       throw new Error('crypto/config.ts is missing (node ace configure @adonis-agora/crypto)');
     }
-    return config;
+    const resolved = ((await configProvider.resolve<CryptoConfig>(this.app, raw)) ??
+      (raw as CryptoConfig)) as CryptoConfig;
+    if (!resolved) {
+      throw new Error('crypto/config.ts is missing (node ace configure @adonis-agora/crypto)');
+    }
+    return defineConfig(resolved);
+  }
+
+  #requireConfig(): CryptoConfig {
+    if (!this.#activeConfig) {
+      throw new Error('@adonis-agora/crypto: the provider is not booted');
+    }
+    return this.#activeConfig;
   }
 
   #build(): Promise<CryptoRuntime> {
@@ -125,20 +233,156 @@ export default class CryptoProvider {
   }
 
   async #doBuild(): Promise<CryptoRuntime> {
-    const config = this.#config();
+    const config = await this.#resolveConfig();
     const logger = await this.#logger();
-    const runtime =
-      config.topology === 'tenant'
-        ? await this.#tenant(config, logger)
-        : await this.#server(config, logger);
-    await this.#subjects(config, runtime);
+    const prepared = await this.#prepare(config, logger, undefined, true);
+    const runtime = this.#createRuntime();
+    this.#assignRuntime(runtime, prepared, undefined);
+    this.#runtime = runtime;
+    this.#activeConfig = prepared.config;
+    this.#consoleConfig = prepared.consoleConfig;
+    if (prepared.service) {
+      const api = prepared.api;
+      logger.info(
+        `[@adonis-agora/crypto] ${prepared.topology}${api ? ` at ${api.prefix}/v1` : ''}`,
+      );
+    }
+    if (prepared.nextTransport) {
+      const transport = prepared.nextTransport;
+      await this.app.booted(async () => {
+        runtime.stopTransport = await transport.start();
+        this.#transportRpc = transport.rpc;
+      });
+    }
     return runtime;
   }
 
-  async #tenant(
+  #createRuntime(): CryptoRuntime {
+    const runtime = {
+      topology: 'standalone',
+      partition: '',
+      operations: undefined as never,
+      operationsFor: () => {
+        throw new Error('@adonis-agora/crypto: the runtime is not ready');
+      },
+      status: () => ({ topology: 'standalone', partition: '', mode: 'local' }),
+    } as unknown as CryptoRuntime;
+    runtime.reload = (input?: CryptoConfig) => this.#reload(runtime, input);
+    return runtime;
+  }
+
+  #reload(runtime: CryptoRuntime, input?: CryptoConfig): Promise<CryptoConfig> {
+    const run = (): Promise<CryptoConfig> => this.#doReload(runtime, input);
+    const task = this.#reloadQueue.then(run, run);
+    this.#reloadQueue = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    return task;
+  }
+
+  async #doReload(runtime: CryptoRuntime, input?: CryptoConfig): Promise<CryptoConfig> {
+    if (!this.#runtime || this.#runtime !== runtime || !this.#activeConfig) {
+      throw new Error('@adonis-agora/crypto: reload() called after the provider shut down');
+    }
+    const previous = { config: this.#activeConfig, runtime };
+    const next = await this.#resolveConfig(input);
+    this.#assertReloadable(previous.config, next);
+    const logger = await this.#logger();
+    const prepared = await this.#prepare(next, logger, previous, false);
+
+    // Start a replacement broker consumer before touching anything: if it fails, the old runtime
+    // and its consumer are still intact.
+    let newStop: (() => Promise<void>) | undefined;
+    if (prepared.nextTransport) {
+      newStop = await prepared.nextTransport.start();
+    }
+
+    // Everything that can throw is done before the synchronous swap below.
+    const oldStop = runtime.stopTransport;
+    if (prepared.apiReload && runtime.api) runtime.api.reload(prepared.apiReload);
+    if (prepared.reuseTransport)
+      prepared.reuseTransport.rpc.reload(prepared.reuseTransport.options);
+    if (prepared.service && prepared.verifyTenant) {
+      reloadTransportCall(runtime, {
+        service: prepared.service,
+        verifyTenant: prepared.verifyTenant,
+      });
+    }
+
+    this.#assignRuntime(runtime, prepared, newStop);
+    this.#activeConfig = prepared.config;
+    if (prepared.nextTransport) this.#transportRpc = prepared.nextTransport.rpc;
+    else if (!prepared.reuseTransport) this.#transportRpc = undefined;
+
+    if (prepared.service) {
+      this.#console?.reload(prepared.service, prepared.partition || undefined);
+      if (this.#commandHandlerOptions) this.#commandHandlerOptions.service = prepared.service;
+      await this.#federated?.reload(prepared.service).catch(() => {});
+    }
+    if (oldStop && !prepared.reuseTransport) {
+      await oldStop().catch((error: unknown) => {
+        logger.warn(
+          `[@adonis-agora/crypto] reload: the previous transport did not stop cleanly (${error instanceof Error ? error.message : String(error)})`,
+        );
+      });
+    }
+    return prepared.config;
+  }
+
+  /** Changes to boot-wired wiring cannot be applied live: fail before touching the runtime. */
+  #assertReloadable(previous: CryptoConfig, next: CryptoConfig): void {
+    const previousTopology = previous.topology ?? 'standalone';
+    const nextTopology = next.topology ?? 'standalone';
+    if (previousTopology !== nextTopology) {
+      throw new Error('crypto: changing `topology` on reload requires a restart');
+    }
+    const unchanged = (field: string, before: unknown, after: unknown) => {
+      if (fingerprint(before) !== fingerprint(after)) {
+        throw new Error(
+          `crypto: changing \`${field}\` on reload requires a restart (it is wired at boot)`,
+        );
+      }
+    };
+    unchanged('envelope', previous.envelope, next.envelope);
+    unchanged('console', previous.console, next.console);
+    unchanged('consoleCommands', previous.consoleCommands, next.consoleCommands);
+    if (previousTopology === 'control-plane') {
+      const prefix = (config: CryptoConfig) =>
+        ((config as ControlPlaneConfig).prefix ?? '/_crypto').replace(/\/$/, '');
+      if (prefix(previous) !== prefix(next)) {
+        throw new Error(
+          'crypto: changing `prefix` on reload requires a restart (the routes are already registered)',
+        );
+      }
+    }
+  }
+
+  async #prepare(
+    config: CryptoConfig,
+    logger: LoggerLike,
+    previous: { config: CryptoConfig; runtime: CryptoRuntime } | undefined,
+    initial: boolean,
+  ): Promise<PreparedRuntime> {
+    const prepared =
+      config.topology === 'tenant'
+        ? await this.#prepareTenant(config, logger, initial)
+        : await this.#prepareServer(config, logger, previous, initial);
+    const subjects = await this.#prepareSubjects(
+      config,
+      prepared.operations,
+      prepared.partition,
+      previous,
+    );
+    if (subjects) prepared.subjects = subjects;
+    return prepared;
+  }
+
+  async #prepareTenant(
     config: TenantTopologyConfig,
-    logger: { info(message: string): void; warn(message: string): void },
-  ): Promise<CryptoRuntime> {
+    logger: LoggerLike,
+    initial: boolean,
+  ): Promise<PreparedRuntime> {
     const tenant = config.tenant ?? {};
     // url, token and partition: `config/crypto.ts` first, then authkit-client's discovery.
     const fields = await resolveTenantFields(this.app.container, tenant, CRYPTO_RESOURCE);
@@ -167,7 +411,8 @@ export default class CryptoProvider {
     const operations = transport ? transportOperations(transport, token) : remoteOperations(client);
     let lastCheckAt: string | undefined;
     let lastError: string | undefined;
-    if (tenant.checkOnBoot !== false && !missingMessage) {
+    // The boot check is a boot-time health signal; reload does not wait on the network.
+    if (initial && tenant.checkOnBoot !== false && !missingMessage) {
       try {
         await (transport ? operations.whoami() : client.whoami());
         lastCheckAt = new Date().toISOString();
@@ -181,7 +426,8 @@ export default class CryptoProvider {
         );
       }
     }
-    const runtime: CryptoRuntime = {
+    return {
+      config,
       topology: 'tenant',
       partition,
       client,
@@ -202,23 +448,40 @@ export default class CryptoProvider {
         ...(lastError !== undefined ? { lastError } : {}),
       }),
     };
-    this.#runtime = runtime;
-    setRuntime(runtime);
-    return runtime;
   }
 
-  async #server(
+  async #prepareServer(
     config: StandaloneConfig | ControlPlaneConfig,
-    logger: { info(message: string): void; warn(message: string): void },
-  ): Promise<CryptoRuntime> {
+    logger: LoggerLike,
+    previous: { config: CryptoConfig; runtime: CryptoRuntime } | undefined,
+    initial: boolean,
+  ): Promise<PreparedRuntime> {
+    const prev =
+      previous && previous.config.topology !== 'tenant'
+        ? {
+            config: previous.config as StandaloneConfig | ControlPlaneConfig,
+            runtime: previous.runtime,
+          }
+        : undefined;
     const keyring = await this.#keyring(config.crypto);
     const factoryContext = this.#factoryContext(
       config.autoCreateSchema ?? true,
       (config as { schema?: string }).schema,
     );
-    const store: CryptoStore = await (config.store ?? stores.lucid())(factoryContext);
-    await store.setup?.();
-    this.#consoleConfig = resolveDashboardConfig(config.console);
+    const previousStore = prev?.runtime.store;
+    const sameStore =
+      previousStore !== undefined &&
+      prev !== undefined &&
+      sameFactory(config.store ?? stores.lucid(), prev.config.store ?? stores.lucid()) &&
+      (config.autoCreateSchema ?? true) === (prev.config.autoCreateSchema ?? true) &&
+      (config as { schema?: string }).schema === (prev.config as { schema?: string }).schema;
+    let store: CryptoStore;
+    if (sameStore && previousStore) {
+      store = previousStore;
+    } else {
+      store = await (config.store ?? stores.lucid())(factoryContext);
+      await store.setup?.();
+    }
     const service = new CryptoService({
       store,
       keyring,
@@ -232,28 +495,82 @@ export default class CryptoProvider {
         ? ((config as StandaloneConfig).app ?? '')
         : '';
     let api: CryptoApi | undefined;
-    let verifyTenant: Awaited<ReturnType<typeof resolveTenantVerifier>> | undefined;
+    let apiReload: CryptoApiOptions | undefined;
+    let verifyTenant: TenantVerifier | undefined;
     if (config.topology === 'control-plane') {
       verifyTenant = await resolveTenantVerifier(config.verifyTenant);
-      api = new CryptoApi({
-        service,
-        verifyTenant,
-        ...(config.prefix !== undefined ? { prefix: config.prefix } : {}),
-        ...(config.corsOrigins !== undefined ? { corsOrigins: config.corsOrigins } : {}),
-        logger,
-      });
+      const existingApi = prev?.runtime.api;
+      if (existingApi) {
+        const nextPrefix = (config.prefix ?? '/_crypto').replace(/\/$/, '');
+        if (existingApi.prefix !== nextPrefix) {
+          throw new Error(
+            'crypto: changing `prefix` on reload requires a restart (the routes are already registered)',
+          );
+        }
+        api = existingApi;
+        apiReload = {
+          service,
+          verifyTenant,
+          ...(config.prefix !== undefined ? { prefix: config.prefix } : {}),
+          ...(config.corsOrigins !== undefined ? { corsOrigins: config.corsOrigins } : {}),
+          logger,
+        };
+      } else {
+        api = new CryptoApi({
+          service,
+          verifyTenant,
+          ...(config.prefix !== undefined ? { prefix: config.prefix } : {}),
+          ...(config.corsOrigins !== undefined ? { corsOrigins: config.corsOrigins } : {}),
+          logger,
+        });
+      }
     }
     const operations = localOperations(service, {
       partition,
       capabilities: ['crypto:*'],
       actor: partition === '' ? 'server' : `app:${partition}`,
     });
-    const runtime: CryptoRuntime = {
+
+    let nextTransport: PreparedRuntime['nextTransport'];
+    let reuseTransport: PreparedRuntime['reuseTransport'];
+    if (config.topology === 'control-plane' && api && verifyTenant && config.transport) {
+      const driver = config.transport;
+      const prevDriver =
+        prev?.config.topology === 'control-plane' ? prev.config.transport : undefined;
+      if (
+        prev &&
+        prevDriver === driver &&
+        prev.runtime.stopTransport !== undefined &&
+        this.#transportRpc !== undefined
+      ) {
+        reuseTransport = { rpc: this.#transportRpc, options: { service, verifyTenant, logger } };
+      } else {
+        const rpc = createCryptoRpc({ service, verifyTenant, logger });
+        nextTransport = {
+          driver,
+          rpc,
+          start: async () => {
+            const stop = await serveBroker(driver, rpc, {
+              deadLetter: async (_message, reason) =>
+                logger.warn(
+                  `[@adonis-agora/crypto] dead-lettered a ${driver.name} message: ${reason}`,
+                ),
+            });
+            logger.info(`[@adonis-agora/crypto] consuming the ${driver.name} transport`);
+            return stop;
+          },
+        };
+      }
+    }
+
+    return {
+      config,
       topology: config.topology ?? 'standalone',
       partition,
       store,
       service,
       ...(api !== undefined ? { api } : {}),
+      ...(apiReload !== undefined ? { apiReload } : {}),
       ...(verifyTenant !== undefined ? { verifyTenant } : {}),
       operations,
       operationsFor: (app, actor) =>
@@ -264,28 +581,41 @@ export default class CryptoProvider {
         mode: 'local',
         lastCheckAt: new Date().toISOString(),
       }),
+      ...(initial ? { consoleConfig: resolveDashboardConfig(config.console) } : {}),
+      ...(nextTransport !== undefined ? { nextTransport } : {}),
+      ...(reuseTransport !== undefined ? { reuseTransport } : {}),
     };
-    this.#runtime = runtime;
+  }
+
+  #assignRuntime(
+    runtime: CryptoRuntime,
+    prepared: PreparedRuntime,
+    newStop: (() => Promise<void>) | undefined,
+  ): void {
+    runtime.topology = prepared.topology;
+    runtime.partition = prepared.partition;
+    runtime.operations = prepared.operations;
+    runtime.operationsFor = prepared.operationsFor;
+    runtime.status = prepared.status;
+    delete runtime.store;
+    if (prepared.store) runtime.store = prepared.store;
+    delete runtime.service;
+    if (prepared.service) runtime.service = prepared.service;
+    delete runtime.api;
+    if (prepared.api) runtime.api = prepared.api;
+    delete runtime.client;
+    if (prepared.client) runtime.client = prepared.client;
+    delete runtime.tenant;
+    if (prepared.tenant) runtime.tenant = prepared.tenant;
+    delete runtime.verifyTenant;
+    if (prepared.verifyTenant) runtime.verifyTenant = prepared.verifyTenant;
+    delete runtime.subjects;
+    if (prepared.subjects) runtime.subjects = prepared.subjects;
+    if (prepared.nextTransport) {
+      if (newStop) runtime.stopTransport = newStop;
+      else delete runtime.stopTransport;
+    } else if (!prepared.reuseTransport) delete runtime.stopTransport;
     setRuntime(runtime);
-    logger.info(
-      `[@adonis-agora/crypto] ${config.topology ?? 'standalone'}${api ? ` at ${api.prefix}/v1` : ''}`,
-    );
-    if (api && verifyTenant && config.topology === 'control-plane' && config.transport) {
-      await this.app.booted(async () => {
-        runtime.stopTransport = await serveBroker(
-          config.transport!,
-          createCryptoRpc({ service, verifyTenant, logger }),
-          {
-            deadLetter: async (_message, reason) =>
-              logger.warn(
-                `[@adonis-agora/crypto] dead-lettered a ${config.transport!.name} message: ${reason}`,
-              ),
-          },
-        );
-        logger.info(`[@adonis-agora/crypto] consuming the ${config.transport!.name} transport`);
-      });
-    }
-    return runtime;
   }
 
   /** What store factories receive: the app's Lucid connection, bound to a schema when asked. */
@@ -318,20 +648,67 @@ export default class CryptoProvider {
     };
   }
 
+  #subjectContext(config: CryptoConfig): { autoCreateSchema: boolean; schema: string | undefined } {
+    return config.topology === 'tenant'
+      ? { autoCreateSchema: true, schema: undefined }
+      : {
+          autoCreateSchema: config.autoCreateSchema ?? true,
+          schema: (config as { schema?: string }).schema,
+        };
+  }
+
   /** `config.subjects`: the subject keys over this runtime's operations, in every topology. */
-  async #subjects(config: CryptoConfig, runtime: CryptoRuntime): Promise<void> {
+  async #prepareSubjects(
+    config: CryptoConfig,
+    operations: CryptoOperations,
+    partition: string,
+    previous: { config: CryptoConfig; runtime: CryptoRuntime } | undefined,
+  ): Promise<SubjectKeys | undefined> {
     const subjects = config.subjects;
-    if (!subjects) return;
-    const context = this.#factoryContext(
-      config.topology === 'tenant' ? true : (config.autoCreateSchema ?? true),
-      config.topology === 'tenant' ? undefined : (config as { schema?: string }).schema,
-    );
-    const store = await (subjects.store ?? dataKeyStores.lucid())(context);
-    await store.setup?.();
-    runtime.subjects = new SubjectKeys({
-      operations: runtime.operations,
+    if (!subjects) return undefined;
+    const prevConfig = previous?.config;
+    const prevSubjectsConfig = prevConfig?.subjects;
+    const prevSubjects = previous?.runtime.subjects;
+    const nextFactory = subjects.store ?? dataKeyStores.lucid();
+    const prevFactory = prevSubjectsConfig?.store ?? dataKeyStores.lucid();
+    const nextContext = this.#subjectContext(config);
+    const prevContext = prevConfig ? this.#subjectContext(prevConfig) : undefined;
+    const sameStore =
+      prevSubjects !== undefined &&
+      prevSubjectsConfig !== undefined &&
+      prevConfig !== undefined &&
+      prevContext !== undefined &&
+      sameFactory(nextFactory, prevFactory) &&
+      nextContext.autoCreateSchema === prevContext.autoCreateSchema &&
+      nextContext.schema === prevContext.schema;
+    let store: DataKeyStore;
+    if (sameStore && prevSubjects) {
+      store = prevSubjects.store;
+    } else {
+      store = await nextFactory(
+        this.#factoryContext(nextContext.autoCreateSchema, nextContext.schema),
+      );
+      await store.setup?.();
+    }
+    const sameOptions =
+      prevSubjects !== undefined &&
+      prevSubjectsConfig !== undefined &&
+      previous !== undefined &&
+      sameStore &&
+      previous.runtime.partition === partition &&
+      prevSubjectsConfig.prefix === subjects.prefix &&
+      prevSubjectsConfig.keyName === subjects.keyName &&
+      prevSubjectsConfig.requireType === subjects.requireType &&
+      prevSubjectsConfig.createKeys === subjects.createKeys &&
+      fingerprint(prevSubjectsConfig.cache) === fingerprint(subjects.cache);
+    if (sameOptions && prevSubjects) {
+      prevSubjects.reloadOperations(operations);
+      return prevSubjects;
+    }
+    return new SubjectKeys({
+      operations,
       store,
-      ...(runtime.partition !== '' ? { app: runtime.partition } : {}),
+      ...(partition !== '' ? { app: partition } : {}),
       ...(subjects.cache !== undefined ? { cache: subjects.cache } : {}),
       ...(subjects.prefix !== undefined ? { prefix: subjects.prefix } : {}),
       ...(subjects.keyName !== undefined ? { keyName: subjects.keyName } : {}),
@@ -472,6 +849,7 @@ export default class CryptoProvider {
       logger,
       ...(this.#federated ? { federated: this.#federated } : {}),
     });
+    this.#console = console;
     if (!config.authorize) {
       logger.warn(
         '[@adonis-agora/crypto] the console has no `authorize`: it is open outside production and denies every request in production. Set `console.authorize` in config/crypto.ts.',
@@ -564,7 +942,7 @@ export default class CryptoProvider {
     runtime: CryptoRuntime,
     logger: { info(message: string): void; warn(message: string): void },
   ): Promise<void> {
-    const config = this.#config();
+    const config = this.#requireConfig();
     const envelope = config.envelope;
     if (!envelope) return;
     const cipher = this.#envelopeCipher(config, runtime);
@@ -642,7 +1020,7 @@ export default class CryptoProvider {
    * answers. A connection that cannot claim a command (no `SET NX`) answers nothing, and says so.
    */
   async ready(): Promise<void> {
-    const config = this.app.config.get<CryptoConfig | undefined>('crypto');
+    const config = this.#activeConfig;
     if (!config || config.topology === 'tenant') return;
     if (this.app.getEnvironment() !== 'web') return;
     const options = config.consoleCommands;
@@ -692,34 +1070,33 @@ export default class CryptoProvider {
         ...(sealedToApp ? { opener: commandKeyOpener(service, partitions) } : {}),
       });
       const seen = new Set<unknown>();
-      await channel.answer(
-        cryptoConsoleCommandHandler({
-          service,
-          actions: options.actions === true,
-          ...(options.capabilities ? { capabilities: options.capabilities } : {}),
-          partitions,
-          protectedKeys: [
-            CONSOLE_COMMAND_KEY,
-            ...(modes.crypto ? [modes.crypto.key ?? CONSOLE_CRYPTO_KEY] : []),
-          ],
-          log: (line) => logger.info(line),
-        }),
-        {
-          // Logged once per reason (a flood of garbage logs one line), then dropped.
-          onRefused: (reason) => {
-            if (seen.has(reason)) return;
-            if (seen.size < 100) seen.add(reason);
-            logger.warn(`[@adonis-agora/crypto] console commands: refused a command (${reason})`);
-          },
-          onError: (error) => {
-            const message = error instanceof Error ? error.message : String(error);
-            const reason = (error as { code?: unknown })?.code ?? message;
-            if (seen.has(reason)) return;
-            if (seen.size < 100) seen.add(reason);
-            logger.warn(`[@adonis-agora/crypto] federated console command dropped: ${message}`);
-          },
+      const handlerOptions: CryptoConsoleCommandHandlerOptions = {
+        service,
+        actions: options.actions === true,
+        ...(options.capabilities ? { capabilities: options.capabilities } : {}),
+        partitions,
+        protectedKeys: [
+          CONSOLE_COMMAND_KEY,
+          ...(modes.crypto ? [modes.crypto.key ?? CONSOLE_CRYPTO_KEY] : []),
+        ],
+        log: (line) => logger.info(line),
+      };
+      this.#commandHandlerOptions = handlerOptions;
+      await channel.answer(cryptoConsoleCommandHandler(handlerOptions), {
+        // Logged once per reason (a flood of garbage logs one line), then dropped.
+        onRefused: (reason) => {
+          if (seen.has(reason)) return;
+          if (seen.size < 100) seen.add(reason);
+          logger.warn(`[@adonis-agora/crypto] console commands: refused a command (${reason})`);
         },
-      );
+        onError: (error) => {
+          const message = error instanceof Error ? error.message : String(error);
+          const reason = (error as { code?: unknown })?.code ?? message;
+          if (seen.has(reason)) return;
+          if (seen.size < 100) seen.add(reason);
+          logger.warn(`[@adonis-agora/crypto] federated console command dropped: ${message}`);
+        },
+      });
       this.#consoleChannel = channel;
       // The command key as a short id only (its public half is in this app's store).
       const sealedTo = sealedToApp
@@ -766,7 +1143,7 @@ export default class CryptoProvider {
    */
   async #resolveConsoleCommands(): Promise<void> {
     this.#appModes = undefined;
-    const config = this.app.config.get<CryptoConfig | undefined>('crypto');
+    const config = this.#activeConfig;
     if (!config || config.topology === 'tenant' || !config.consoleCommands) return;
     if (this.app.getEnvironment() !== 'web') return;
     const modes = resolveAppCommandModes(config, { authkit: await this.#authkit() });
@@ -818,6 +1195,7 @@ export default class CryptoProvider {
   async shutdown(): Promise<void> {
     await this.#consoleChannel?.close();
     this.#consoleChannel = undefined;
+    this.#commandHandlerOptions = undefined;
     await this.#federated?.close();
     this.#federated = undefined;
     await this.#runtime?.stopTransport?.().catch(() => {});
@@ -825,6 +1203,12 @@ export default class CryptoProvider {
     setRuntime(undefined);
     this.#runtime = undefined;
     this.#building = undefined;
+    this.#activeConfig = undefined;
+    this.#rawConfig = undefined;
+    this.#hasRawConfig = false;
+    this.#reloadQueue = Promise.resolve();
+    this.#transportRpc = undefined;
+    this.#console = undefined;
     this.#consoleConfig = undefined;
     this.#authkitClient = undefined;
     this.#appModes = undefined;

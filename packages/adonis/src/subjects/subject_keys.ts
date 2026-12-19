@@ -121,7 +121,7 @@ const AUDIT_CONTEXT = 'subject-keys';
 export class SubjectKeys {
   readonly cache: DataKeyCache;
   readonly store: DataKeyStore;
-  readonly #operations: SubjectKeyOperations;
+  #operations: SubjectKeyOperations;
   readonly #prefix: string;
   readonly #keyName: ((id: SubjectId, type: string | undefined) => string) | undefined;
   readonly #requireType: boolean;
@@ -150,6 +150,14 @@ export class SubjectKeys {
     this.#lazy = (options.createKeys ?? 'lazy') === 'lazy';
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#app = options.app === '' ? undefined : options.app;
+  }
+
+  /**
+   * Swaps the control-plane operations after a config reload, keeping the cache and every
+   * in-flight map of this instance. The previous operations keep serving in-flight calls.
+   */
+  reloadOperations(operations: SubjectKeyOperations): void {
+    this.#operations = operations;
   }
 
   /**

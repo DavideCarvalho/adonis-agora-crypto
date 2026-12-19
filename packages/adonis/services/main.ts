@@ -28,6 +28,7 @@ import type {
   Whoami,
 } from '@adonis-agora/crypto-core';
 import type { AuditListQuery } from '../src/crypto/service.js';
+import type { CryptoConfig } from '../src/define_config.js';
 import type { OperationListQuery } from '../src/operations.js';
 import type { CryptoStatus } from '../src/runtime.js';
 import { getRuntime, hasRuntime } from '../src/services/accessor.js';
@@ -155,6 +156,15 @@ const crypto = {
   /** Where this process stands: local or remote, and whether the last check worked. */
   status(): CryptoStatus | undefined {
     return hasRuntime() ? getRuntime().status() : undefined;
+  },
+
+  /**
+   * Reloads `config/crypto.ts` in place (re-resolving a `configProvider`, or using `nextConfig`
+   * directly). The booted runtime and this service object stay the same; on an invalid config the
+   * previous one keeps working.
+   */
+  reload(nextConfig?: CryptoConfig): Promise<CryptoConfig> {
+    return getRuntime().reload(nextConfig);
   },
 
   /**
