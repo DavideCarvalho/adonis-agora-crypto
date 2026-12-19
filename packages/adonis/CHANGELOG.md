@@ -1,5 +1,11 @@
 # @adonis-agora/crypto
 
+## 1.3.0
+
+### Minor Changes
+
+- [#56](https://github.com/DavideCarvalho/adonis-agora-crypto/pull/56) [`6cb61bc`](https://github.com/DavideCarvalho/adonis-agora-crypto/commit/6cb61bc0a185e46e7e14971841e796453a23cd20) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - Support `configProvider` resolution and live config reload on the main singleton (`reload(nextConfig?)`), with validation, atomic swap, rollback to the previous config on failure, and boot-only field guards.
+
 ## 1.2.2
 
 ### Patch Changes
