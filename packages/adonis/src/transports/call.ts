@@ -1,4 +1,5 @@
 import type { TransportReplyMessage } from '@adonis-agora/crypto-core';
+import type { CryptoService } from '../crypto/service.js';
 import type { CryptoRuntime } from '../runtime.js';
 import { getRuntime } from '../services/accessor.js';
 import { type CryptoRpc, createCryptoRpc } from './rpc.js';
@@ -56,4 +57,18 @@ export function handleTransportCall(
     rpcs.set(runtime, rpc);
   }
   return rpc.handle(message);
+}
+
+/**
+ * Updates the RPC `handleTransportCall` caches for a runtime after a config reload. A message
+ * already being handled keeps the previous service; new calls use the reloaded one.
+ */
+export function reloadTransportCall(
+  runtime: CryptoRuntime,
+  options: { service: CryptoService; verifyTenant: CryptoRuntime['verifyTenant'] },
+): void {
+  const rpc = rpcs.get(runtime);
+  if (rpc && options.verifyTenant) {
+    rpc.reload({ service: options.service, verifyTenant: options.verifyTenant });
+  }
 }

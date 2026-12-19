@@ -1,5 +1,6 @@
 import type { CryptoClient, ServerUrlSource, TenantTokenSource } from '@adonis-agora/crypto-core';
 import type { CryptoService } from './crypto/service.js';
+import type { CryptoConfig } from './define_config.js';
 import type { CryptoApi } from './http/api.js';
 import type { ResolvedInboundEnvelope } from './http/envelope_global.js';
 import type { CryptoOperations } from './operations.js';
@@ -63,4 +64,10 @@ export interface CryptoRuntime {
    */
   operationsFor(partition: string, actor: string): CryptoOperations;
   status(): CryptoStatus;
+  /**
+   * Re-resolves the stored `config/crypto.ts` source (`configProvider` included) and swaps the
+   * config-dependent runtime in place, keeping this same singleton. Pass a config to skip the
+   * source. Validation or apply failures throw and leave the previous config running.
+   */
+  reload(input?: CryptoConfig): Promise<CryptoConfig>;
 }

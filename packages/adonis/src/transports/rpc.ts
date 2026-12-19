@@ -29,6 +29,11 @@ export interface CryptoRpc {
   handle(message: unknown): Promise<TransportReplyMessage>;
   /** For drivers that dead-letter poison messages instead of replying. */
   isPoison(message: unknown): boolean;
+  /**
+   * Swaps the service and verifier after a config reload, keeping the dedupe window. Messages
+   * already in flight finish with the previous service.
+   */
+  reload(options: Pick<CryptoRpcOptions, 'service' | 'verifyTenant' | 'logger'>): void;
 }
 
 const OPERATIONS = new Set<string>([
@@ -70,7 +75,9 @@ const errorReply = (id: string, code: CryptoErrorCode, message: string): Transpo
  * deduped per partition, the payload is size-capped and the age is bounded.
  */
 export function createCryptoRpc(options: CryptoRpcOptions): CryptoRpc {
-  const verifyTenant = resolveTenantVerifier(options.verifyTenant);
+  let service = options.service;
+  let verifyTenant = resolveTenantVerifier(options.verifyTenant);
+  let logger = options.logger;
   const dedupe = options.dedupe ?? createDedupe();
   const maxAgeMs = options.maxAgeMs ?? 5 * 60 * 1000;
   const maxBytes = options.maxMessageBytes;
@@ -92,8 +99,11 @@ export function createCryptoRpc(options: CryptoRpcOptions): CryptoRpc {
     return value as TransportCallMessage;
   };
 
-  const principalFor = async (message: TransportCallMessage): Promise<CryptoPrincipal | null> => {
-    const verified = await verifyTenant({ token: message.token });
+  const principalFor = async (
+    message: TransportCallMessage,
+    verify: typeof verifyTenant,
+  ): Promise<CryptoPrincipal | null> => {
+    const verified = await verify({ token: message.token });
     if (!verified) return null;
     return {
       partition: verified.partition,
@@ -103,8 +113,12 @@ export function createCryptoRpc(options: CryptoRpcOptions): CryptoRpc {
     };
   };
 
-  const run = (principal: CryptoPrincipal, message: TransportCallMessage): Promise<unknown> => {
-    const service = options.service;
+  const run = (
+    principal: CryptoPrincipal,
+    message: TransportCallMessage,
+    currentService: CryptoService,
+  ): Promise<unknown> => {
+    const service = currentService;
     const input = (message.input ?? {}) as Record<string, unknown>;
     // A batch call travels on the same operation name with `{ items, batch: true }`, so the
     // transport carries the same six batchable operations the HTTP wire does.
@@ -187,7 +201,17 @@ export function createCryptoRpc(options: CryptoRpcOptions): CryptoRpc {
       }
       return false;
     },
+    reload(next) {
+      service = next.service;
+      verifyTenant = resolveTenantVerifier(next.verifyTenant);
+      logger = next.logger;
+    },
     async handle(message) {
+      // Snapshot the live config: a reload applied while this message is in flight must not switch
+      // it halfway through to another service.
+      const currentService = service;
+      const currentVerify = verifyTenant;
+      const currentLogger = logger;
       const parsed = parse(message);
       if (parsed === null) return errorReply('', 'invalid', 'crypto: malformed transport message');
       try {
@@ -198,18 +222,18 @@ export function createCryptoRpc(options: CryptoRpcOptions): CryptoRpc {
       if (Math.abs(Date.now() - parsed.issuedAt) > maxAgeMs) {
         return errorReply(parsed.id, 'invalid', 'crypto: stale transport message');
       }
-      const principal = await principalFor(parsed);
+      const principal = await principalFor(parsed, currentVerify);
       if (principal === null)
         return errorReply(parsed.id, 'unauthenticated', 'crypto: unauthorized');
       if (!dedupe.seen(transportDedupeKey(principal.partition, parsed.id))) {
         return errorReply(parsed.id, 'conflict', 'crypto: duplicate transport message');
       }
       try {
-        const result = await run(principal, parsed);
+        const result = await run(principal, parsed, currentService);
         return { v: TRANSPORT_MESSAGE_VERSION, id: parsed.id, ok: true, result };
       } catch (error) {
         if (error instanceof CryptoError) return errorReply(parsed.id, error.code, error.message);
-        options.logger?.warn(`[@adonis-agora/crypto] transport operation failed: ${String(error)}`);
+        currentLogger?.warn(`[@adonis-agora/crypto] transport operation failed: ${String(error)}`);
         return errorReply(parsed.id, 'unreadable', 'crypto: transport operation failed');
       }
     },

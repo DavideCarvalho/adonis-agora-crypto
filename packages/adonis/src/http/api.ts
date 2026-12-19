@@ -77,14 +77,35 @@ function paramsOf(ctx: HttpContext): Record<string, string> {
  */
 export class CryptoApi {
   readonly prefix: string;
-  readonly service: CryptoService;
-  readonly rpc: CryptoRpc;
+  service: CryptoService;
+  rpc: CryptoRpc;
 
-  constructor(private readonly options: CryptoApiOptions) {
+  constructor(private options: CryptoApiOptions) {
     this.prefix = (options.prefix ?? '/_crypto').replace(/\/$/, '');
     this.service = options.service;
     // The same envelope the broker drivers carry, so `transports.http` and the rest agree.
     this.rpc = createCryptoRpc({
+      service: options.service,
+      verifyTenant: options.verifyTenant,
+      ...(options.logger ? { logger: options.logger } : {}),
+    });
+  }
+
+  /**
+   * Swaps the service, verifier and dynamic options (CORS, logger) after a config reload, keeping
+   * the route closures and the transport RPC's dedupe window. The prefix is bound to the router
+   * and cannot change.
+   */
+  reload(options: CryptoApiOptions): void {
+    const nextPrefix = (options.prefix ?? '/_crypto').replace(/\/$/, '');
+    if (nextPrefix !== this.prefix) {
+      throw new Error(
+        'crypto: changing `prefix` requires a restart (the routes are already registered)',
+      );
+    }
+    this.options = options;
+    this.service = options.service;
+    this.rpc.reload({
       service: options.service,
       verifyTenant: options.verifyTenant,
       ...(options.logger ? { logger: options.logger } : {}),

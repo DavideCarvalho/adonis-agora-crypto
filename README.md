@@ -68,6 +68,43 @@ const { ciphertext } = await crypto.encrypt({ key: 'pii', plaintext: email })
 const { plaintext } = await crypto.decrypt({ key: 'pii', ciphertext })
 ```
 
+## Live config reload
+
+`config/crypto.ts` can export a plain object or a `configProvider` from `@adonisjs/core`:
+
+```ts title="config/crypto.ts"
+import { configProvider } from '@adonisjs/core'
+import { defineConfig, stores } from '@adonis-agora/crypto'
+
+export default configProvider.create(async () =>
+  defineConfig({
+    topology: 'standalone',
+    app: 'shop',
+    store: stores.memory(),
+    crypto: { keys: [env.get('CRYPTO_ROOT_KEY')] },
+  }),
+)
+```
+
+Call `crypto.reload()` to re-resolve that source, validate it and swap the live runtime in place
+(the `services/main` object and `'agora.crypto'` singleton stay the same). Pass a config directly
+with `crypto.reload(nextConfig)`. An invalid config or a failed apply throws and keeps the previous
+config running. With `@adonis-agora/config`, subscribe to the keys that may change:
+
+```ts
+import config from '@adonis-agora/config/services/main'
+import crypto from '@adonis-agora/crypto/services/main'
+
+config.onChange('crypto.*', () => crypto.reload())
+```
+
+Reload covers the config-dependent runtime: tenant `url`/`token`/`partition`/transport/timeouts,
+the server's root keyring (`crypto.keys` / `crypto.encryption` / `crypto.kms`), `store` (reused
+when unchanged), `verifyTenant`, `maxBatchSize`, `sealProvisioning`, `subjects`, control-plane
+`corsOrigins` and broker transport. In-flight calls finish with the previous client/service. Changes
+to `topology`, control-plane `prefix`, `console`/`consoleCommands` and `envelope` are wired at boot
+and rejected on reload (restart to apply them).
+
 - **Keys** are named per app (partition) and versioned: rotating adds a version, and old ciphertext
   keeps opening down to `minDecryptionVersion`. Types are `aes256-gcm`, `x25519`, `ed25519`,
   `hmac-sha256`, plus the 18 post-quantum ones (`ml-kem-*`, `ml-dsa-*`, `slh-dsa-*`).
