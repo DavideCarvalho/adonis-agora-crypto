@@ -85,6 +85,20 @@ export interface AuditCounts {
   lastAt?: string;
 }
 
+/** Which version of a key a combined key + version read selects. */
+export interface KeyVersionLookup {
+  /** Version number to read; omitted means the key's current latest version. */
+  version?: number;
+  /** Select the version with this kid instead of a version number (x25519 decrypt). */
+  kid?: string;
+}
+
+/** One key and, when it exists, the version selected by {@link KeyVersionLookup}. */
+export interface KeyWithVersion {
+  key: CryptoKeyRecord;
+  version: CryptoKeyVersionRecord | null;
+}
+
 export interface KeyPolicyPatch {
   description?: string | null;
   minDecryptionVersion?: number;
@@ -108,6 +122,15 @@ export interface CryptoStore {
   /** Every app that holds a key, sorted. */
   partitions(): Promise<string[]>;
   version(partition: string, name: string, version: number): Promise<CryptoKeyVersionRecord | null>;
+  /**
+   * Reads a key and one of its versions in one round trip (the service's hot path). Optional for
+   * third-party stores: without it the service calls `getKey` then `version`.
+   */
+  keyWithVersion?(
+    partition: string,
+    name: string,
+    lookup?: KeyVersionLookup,
+  ): Promise<KeyWithVersion | null>;
   /** Every version of a key, oldest first. */
   versions(partition: string, name: string): Promise<CryptoKeyVersionRecord[]>;
   /** Inserts the key and its first version. Fails when the name is taken. */

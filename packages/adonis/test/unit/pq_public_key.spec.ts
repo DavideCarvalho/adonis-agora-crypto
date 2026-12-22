@@ -67,6 +67,11 @@ describe('post-quantum public keys', () => {
       },
     };
     crypto.store.version = async () => tampered as never;
+    const realKeyWithVersion = crypto.store.keyWithVersion!.bind(crypto.store);
+    crypto.store.keyWithVersion = async (partition, name, lookup) => {
+      const found = await realKeyWithVersion(partition, name, lookup);
+      return found ? { key: found.key, version: tampered as never } : found;
+    };
 
     await expect(crypto.service.publicKey(crypto.principal, 'pqpub')).rejects.toMatchObject({
       code: 'unreadable',
@@ -98,6 +103,11 @@ describe('post-quantum public keys', () => {
     };
     crypto.store.versions = async () => [swapped as never];
     crypto.store.version = async () => swapped as never;
+    const realKeyWithVersion = crypto.store.keyWithVersion!.bind(crypto.store);
+    crypto.store.keyWithVersion = async (partition, name, lookup) => {
+      const found = await realKeyWithVersion(partition, name, lookup);
+      return found ? { key: found.key, version: swapped as never } : found;
+    };
 
     // The view may report the column as-is, because there is nothing to derive from ...
     const view = await crypto.service.getKey(crypto.principal, 'pqpub');

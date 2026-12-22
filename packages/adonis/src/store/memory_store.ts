@@ -9,6 +9,8 @@ import {
   type CryptoKeyVersionRecord,
   type CryptoStore,
   type KeyPolicyPatch,
+  type KeyVersionLookup,
+  type KeyWithVersion,
 } from './store.js';
 
 const slot = (partition: string, name: string) => `${partition}\u0000${name}`;
@@ -74,6 +76,22 @@ export class MemoryStore implements CryptoStore {
       .get(slot(partition, name))
       ?.find((record) => record.version === version);
     return found ? { ...found } : null;
+  }
+
+  async keyWithVersion(
+    partition: string,
+    name: string,
+    lookup: KeyVersionLookup = {},
+  ): Promise<KeyWithVersion | null> {
+    const id = slot(partition, name);
+    const record = this.#keys.get(id);
+    if (!record) return null;
+    const versions = this.#versions.get(id) ?? [];
+    const found =
+      lookup.kid !== undefined
+        ? versions.find((entry) => entry.kid === lookup.kid)
+        : versions.find((entry) => entry.version === (lookup.version ?? record.latestVersion));
+    return { key: { ...record }, version: found ? { ...found } : null };
   }
 
   async versions(partition: string, name: string): Promise<CryptoKeyVersionRecord[]> {

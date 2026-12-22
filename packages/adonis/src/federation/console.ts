@@ -218,6 +218,19 @@ export function readOnlyCryptoStore(store: CryptoStore): CryptoStore {
       const found = await store.version(partition, name, version);
       return found ? withoutMaterial(found) : null;
     },
+    ...(store.keyWithVersion
+      ? {
+          keyWithVersion: async (partition, name, lookup) => {
+            const found = await store.keyWithVersion!(partition, name, lookup);
+            return found
+              ? {
+                  key: found.key,
+                  version: found.version ? withoutMaterial(found.version) : null,
+                }
+              : null;
+          },
+        }
+      : {}),
     versions: async (partition, name) =>
       (await store.versions(partition, name)).map(withoutMaterial),
     listAudit: (partition, query) => store.listAudit(partition, query),

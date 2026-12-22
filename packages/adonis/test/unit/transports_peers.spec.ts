@@ -13,9 +13,10 @@ import { createCryptoRpc } from '../../src/transports/rpc.js';
 const verifyTenant = async (request: { token?: string }) =>
   request.token === 'tenant-token' ? { partition: 'shop', capabilities: ['crypto:*'] } : null;
 
-function memoryRedis(): RedisLike {
+function memoryRedis() {
   const lists = new Map<string, string[]>();
-  return {
+  const stats = { expire: [] as Array<{ key: string; seconds: number }>, del: [] as string[] };
+  const connection: RedisLike = {
     async lpush(key, value) {
       const list = lists.get(key) ?? [];
       list.unshift(value);
@@ -33,11 +34,17 @@ function memoryRedis(): RedisLike {
       }
       return null;
     },
+    async expire(key, seconds) {
+      stats.expire.push({ key, seconds });
+      return 1;
+    },
     async del(key) {
+      stats.del.push(key);
       lists.delete(key);
       return 1;
     },
   };
+  return Object.assign(connection, { stats });
 }
 
 /** A fake BullMQ pair: `add` stores the job, `waitUntilFinished` resolves when the worker replies. */
@@ -178,6 +185,67 @@ describe('queue driver (@adonisjs/queue has no await-result)', () => {
     });
     const reply = (await call) as TransportReplyMessage;
     expect(reply).toMatchObject({ ok: true });
+    expect(redis.stats.expire).toEqual([{ key: 'crypto:reply:queue-1', seconds: 60 }]);
+    expect(redis.stats.del).toEqual([]);
     await stop();
+  });
+
+  it('sets a reply TTL and clears the reply key on timeout', async () => {
+    const redis = memoryRedis();
+    let consumer: ((payload: unknown) => Promise<void>) | undefined;
+    const driver = queueTransport({
+      connection: redis,
+      timeoutMs: 5000,
+      dispatch: async () => ({ jobId: '1' }),
+      consume: async (onMessage) => {
+        consumer = onMessage;
+        return async () => {};
+      },
+    });
+    await driver.serve(async (message) => ({
+      v: 1,
+      id: message.id,
+      ok: true,
+      result: { ok: true },
+    }));
+
+    await expect(
+      driver.request(
+        {
+          v: 1,
+          id: 'queue-timeout',
+          operation: 'whoami',
+          input: {},
+          token: 'tenant-token',
+          issuedAt: Date.now(),
+        },
+        5,
+      ),
+    ).rejects.toMatchObject({ code: 'timeout' });
+    expect(redis.stats.del).toContain('crypto:reply:queue-timeout');
+
+    const call = driver.request(
+      {
+        v: 1,
+        id: 'queue-ttl',
+        operation: 'whoami',
+        input: {},
+        token: 'tenant-token',
+        issuedAt: Date.now(),
+      },
+      2000,
+    );
+    await consumer!({
+      v: 1,
+      id: 'queue-ttl',
+      operation: 'whoami',
+      input: {},
+      token: 'tenant-token',
+      issuedAt: Date.now(),
+    });
+    const reply = (await call) as TransportReplyMessage;
+    expect(reply).toMatchObject({ ok: true, id: 'queue-ttl' });
+    expect(redis.stats.expire).toEqual([{ key: 'crypto:reply:queue-ttl', seconds: 60 }]);
+    expect(redis.stats.del).toEqual(['crypto:reply:queue-timeout']);
   });
 });
