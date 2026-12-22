@@ -16,9 +16,6 @@ function counting(store: CryptoStore) {
   };
   const proxy = new Proxy(store, {
     get(target, property) {
-      if (property === 'keyWithVersion' && typeof target.keyWithVersion !== 'function') {
-        return undefined;
-      }
       const value = Reflect.get(target, property, target);
       if (typeof value !== 'function') return value;
       const method = property as string;
@@ -29,17 +26,6 @@ function counting(store: CryptoStore) {
     },
   }) as CryptoStore;
   return { store: proxy, calls };
-}
-
-/** A store with no combined read, exercising the service's 1.x fallback path. */
-function withoutCombined(store: CryptoStore): CryptoStore {
-  return new Proxy(store, {
-    get(target, property) {
-      if (property === 'keyWithVersion') return undefined;
-      const value = Reflect.get(target, property, target);
-      return typeof value === 'function' ? value.bind(target) : value;
-    },
-  }) as CryptoStore;
 }
 
 async function seeded(store: CryptoStore) {
@@ -91,129 +77,86 @@ describe('service key + version hot path', () => {
     expect(counted.calls).toMatchObject({ keyWithVersion: 1, getKey: 0, version: 0, versions: 0 });
   });
 
-  it('keeps the old getKey + version calls for a custom store without keyWithVersion', async () => {
-    const inner = new MemoryStore();
-    const counted = counting(withoutCombined(inner));
-    const { service, cipher, box } = await seeded(counted.store);
-
-    counted.calls.getKey = 0;
-    counted.calls.version = 0;
-    counted.calls.versions = 0;
-    counted.calls.keyWithVersion = 0;
-
-    await service.encrypt(principal, { key: 'orders', plaintext: 'x' });
-    expect(counted.calls).toMatchObject({ getKey: 1, version: 1, keyWithVersion: 0 });
-
-    counted.calls.getKey = 0;
-    counted.calls.version = 0;
-    await service.decrypt(principal, { key: 'orders', ciphertext: cipher });
-    expect(counted.calls).toMatchObject({ getKey: 1, version: 1, keyWithVersion: 0 });
-
-    counted.calls.getKey = 0;
-    counted.calls.versions = 0;
-    counted.calls.version = 0;
-    await service.decrypt(principal, { key: 'inbox', ciphertext: box });
-    expect(counted.calls).toMatchObject({ getKey: 1, versions: 1, version: 1, keyWithVersion: 0 });
+  it('builds the createKey view from the version it just wrote without reading it back', async () => {
+    const counted = counting(new MemoryStore());
+    const service = new CryptoService({ store: counted.store, keyring: testKeyring() });
+    const created = await service.createKey(principal, { name: 'orders', type: 'aes256-gcm' });
+    expect(counted.calls.versions).toBe(0);
+    expect(created).toMatchObject({ name: 'orders', latestVersion: 1 });
+    expect(created.versions).toEqual([expect.objectContaining({ version: 1, status: 'latest' })]);
   });
 
-  it('keeps the same error code and message for every failure on both paths', async () => {
-    const combinedStore = new MemoryStore();
-    const fallbackStore = new MemoryStore();
-    const combined = await seeded(combinedStore);
-    await seeded(fallbackStore);
-    const fallbackService = new CryptoService({
-      store: withoutCombined(fallbackStore),
-      keyring: testKeyring(),
+  it('keeps key and version error ordering and messages', async () => {
+    const { service, cipher } = await seeded(new MemoryStore());
+    const capture = async (run: () => Promise<unknown>) => {
+      try {
+        await run();
+        return 'ok';
+      } catch (error) {
+        const failure = error as { code?: string; message?: string };
+        return `${failure.code}:${failure.message}`;
+      }
+    };
+
+    await service.rotateKey(principal, 'orders');
+    await service.updateKeyPolicy(principal, 'orders', { minDecryptionVersion: 2 });
+    await service.updateKeyPolicy(principal, 'orders', { deletionAllowed: true });
+    await service.createKey(principal, { name: 'gone', type: 'aes256-gcm', deletionAllowed: true });
+    await service.deleteKey(principal, 'gone');
+
+    expect(await capture(() => service.encrypt(principal, { key: 'nope', plaintext: 'x' }))).toBe(
+      'not_found:crypto: no key named "nope"',
+    );
+    expect(await capture(() => service.encrypt(principal, { key: 'gone', plaintext: 'x' }))).toBe(
+      'deleted:crypto: key "gone" was deleted',
+    );
+    expect(
+      await capture(() => service.encrypt(principal, { key: 'orders', plaintext: 7, version: 99 })),
+    ).toBe('invalid:crypto: plaintext must be a string');
+    expect(
+      await capture(() =>
+        service.encrypt(principal, { key: 'orders', plaintext: 'x', version: 99 }),
+      ),
+    ).toBe('invalid:crypto: "orders" has no version 99');
+    expect(
+      await capture(() =>
+        service.encrypt(principal, { key: 'orders', plaintext: 'x', version: 1 }),
+      ),
+    ).toBe('invalid:crypto: version 1 of "orders" is retired (minDecryptionVersion is 2)');
+    expect(
+      await capture(() => service.decrypt(principal, { key: 'orders', ciphertext: cipher })),
+    ).toBe('invalid:crypto: version 1 of "orders" is retired (minDecryptionVersion is 2)');
+  });
+
+  it('reports a missing version row from a store that answers key + null version', async () => {
+    const store = new MemoryStore();
+    const service = new CryptoService({ store, keyring: testKeyring() });
+    await service.createKey(principal, { name: 'orders', type: 'aes256-gcm' });
+    const found = await store.keyWithVersion('shop', 'orders');
+    const broken: CryptoStore = {
+      ...store,
+      getKey: (partition, name) => store.getKey(partition, name),
+      listKeys: (partition) => store.listKeys(partition),
+      partitions: () => store.partitions(),
+      version: (partition, name, version) => store.version(partition, name, version),
+      keyWithVersion: async () => (found ? { key: found.key, version: null } : null),
+      versions: (partition, name) => store.versions(partition, name),
+      createKey: (key, version) => store.createKey(key, version),
+      addVersion: (version, next) => store.addVersion(version, next),
+      updateKey: (partition, name, patch) => store.updateKey(partition, name, patch),
+      replaceMaterial: (partition, name, version, sealed, kid) =>
+        store.replaceMaterial(partition, name, version, sealed, kid),
+      deleteKey: (partition, name, at, by) => store.deleteKey(partition, name, at, by),
+      appendAudit: (record) => store.appendAudit(record),
+      listAudit: (partition, query) => store.listAudit(partition, query),
+      auditCounts: (partition, since) => store.auditCounts(partition, since),
+    };
+    const brokenService = new CryptoService({ store: broken, keyring: testKeyring() });
+    await expect(
+      brokenService.encrypt(principal, { key: 'orders', plaintext: 'x' }),
+    ).rejects.toMatchObject({
+      code: 'not_found',
+      message: 'crypto: "orders" has no version 1',
     });
-
-    // Retire v1 on a rotated key for both services, and a deleted key.
-    for (const service of [combined.service, fallbackService]) {
-      await service.rotateKey(principal, 'orders');
-      await service.updateKeyPolicy(principal, 'orders', { minDecryptionVersion: 2 });
-      await service.updateKeyPolicy(principal, 'orders', { exportable: false });
-    }
-
-    const otherCipher = (
-      await combined.service.encrypt(principal, { key: 'secret', plaintext: 'other' })
-    ).ciphertext;
-    const calls: Array<[string, (service: CryptoService) => Promise<unknown>]> = [
-      [
-        'missing key with bad version',
-        (s) => s.encrypt(principal, { key: 'nope', plaintext: 'x', version: 0 } as never),
-      ],
-      [
-        'wrong type with bad version',
-        (s) => s.encrypt(principal, { key: 'digest', plaintext: 'x', version: 0 } as never),
-      ],
-      [
-        'invalid version zero',
-        (s) => s.encrypt(principal, { key: 'orders', plaintext: 'x', version: 0 } as never),
-      ],
-      [
-        'invalid version float',
-        (s) => s.encrypt(principal, { key: 'orders', plaintext: 'x', version: 1.5 } as never),
-      ],
-      [
-        'version beyond latest',
-        (s) => s.encrypt(principal, { key: 'orders', plaintext: 'x', version: 99 } as never),
-      ],
-      [
-        'retired version',
-        (s) => s.encrypt(principal, { key: 'orders', plaintext: 'x', version: 1 } as never),
-      ],
-      [
-        'bad plaintext before version',
-        (s) => s.encrypt(principal, { key: 'orders', plaintext: 7, version: 99 } as never),
-      ],
-      [
-        'bad aad before version',
-        (s) =>
-          s.encrypt(principal, { key: 'orders', plaintext: 'x', aad: 7, version: 99 } as never),
-      ],
-      ['not exportable before version', (s) => s.exportKey(principal, 'orders', 0)],
-      [
-        'decrypt wrong prefix',
-        (s) => s.decrypt(principal, { key: 'orders', ciphertext: 'not-a-ciphertext' }),
-      ],
-      [
-        'decrypt belongs to another key',
-        (s) => s.decrypt(principal, { key: 'orders', ciphertext: otherCipher }),
-      ],
-      [
-        'decrypt retired version',
-        (s) => s.decrypt(principal, { key: 'orders', ciphertext: combined.cipher }),
-      ],
-      [
-        'decrypt x25519 wrong prefix',
-        (s) => s.decrypt(principal, { key: 'inbox', ciphertext: combined.cipher }),
-      ],
-      [
-        'decrypt x25519 unknown kid',
-        (s) =>
-          s.decrypt(principal, {
-            key: 'inbox',
-            ciphertext: 'agora:pk1:unknown-kid:AAAA:AAAA:AAAA',
-          }),
-      ],
-      ['publicKey on symmetric key', (s) => s.publicKey(principal, 'orders')],
-      ['hmac wrong key type', (s) => s.hmac(principal, { key: 'orders', message: 'm' })],
-      ['sign wrong key type', (s) => s.sign(principal, { key: 'orders', message: 'm' })],
-      ['datakey wrong key type', (s) => s.generateDataKey(principal, { key: 'inbox' })],
-    ];
-
-    for (const [label, run] of calls) {
-      const capture = async (service: CryptoService) => {
-        try {
-          await run(service);
-          return 'ok';
-        } catch (error) {
-          const failure = error as { code?: string; message?: string };
-          return `${failure.code}:${failure.message}`;
-        }
-      };
-      const combinedResult = await capture(combined.service);
-      const fallbackResult = await capture(fallbackService);
-      expect(combinedResult, label).toBe(fallbackResult);
-    }
   });
 });

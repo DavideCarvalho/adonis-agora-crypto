@@ -65,17 +65,24 @@ const memoryCryptoStore = tagFactory<CryptoStore>(() => new MemoryStore(), 'memo
 const memoryDataKeyStore = tagFactory<DataKeyStore>(() => new MemoryDataKeyStore(), 'memory');
 
 export const stores = {
-  /** Keys and the audit trail in your database (Postgres, MySQL, SQLite). The default. */
-  lucid(options: { connection?: string; autoCreateSchema?: boolean } = {}): Factory<CryptoStore> {
+  /**
+   * Keys and the audit trail in your database (Postgres, MySQL, SQLite). The default.
+   * `cacheTtlMs` bounds how long this instance caches key records and versions (default 5000;
+   * `0` disables).
+   */
+  lucid(
+    options: { connection?: string; autoCreateSchema?: boolean; cacheTtlMs?: number } = {},
+  ): Factory<CryptoStore> {
     return tagFactory(
       describeStackUse(
         async (context: FactoryContext) =>
           new LucidStore(await context.db(options.connection), {
             autoCreateSchema: options.autoCreateSchema ?? context.autoCreateSchema,
+            ...(options.cacheTtlMs !== undefined ? { cacheTtlMs: options.cacheTtlMs } : {}),
           }),
         () => lucidUse(options.connection, 'keys'),
       ),
-      `lucid:${options.connection ?? ''}:${options.autoCreateSchema ?? 'default'}`,
+      `lucid:${options.connection ?? ''}:${options.autoCreateSchema ?? 'default'}:${options.cacheTtlMs ?? 'default'}`,
     );
   },
   /** In process memory: tests and local development (key material is still sealed). */

@@ -28,7 +28,28 @@ export interface LucidStoreOptions {
    * and every write is refused. Default `false`.
    */
   metadataOnly?: boolean;
+  /**
+   * How long key records and their version rows stay cached in this store instance, in ms.
+   * Default `5000`; `0` disables the cache. Writes through this store invalidate their key
+   * immediately; writes from another process are observed after the TTL.
+   */
+  cacheTtlMs?: number;
 }
+
+const DEFAULT_CACHE_TTL_MS = 5_000;
+/** Upper bound on cached keys per store instance (oldest entry evicted first). */
+const MAX_CACHE_ENTRIES = 1_024;
+
+interface CachedKey {
+  key: CryptoKeyRecord;
+  versions: Map<number, CryptoKeyVersionRecord>;
+  kids: Map<string, number>;
+  /** True once every version of the key was loaded by `versions()`. */
+  complete: boolean;
+  expiresAt: number;
+}
+
+const cacheSlot = (partition: string, name: string) => `${partition}\u0000${name}`;
 
 interface KeyRow {
   app: string;
@@ -206,12 +227,15 @@ function auditOf(row: AuditRow): CryptoAuditRecord {
  */
 export class LucidStore implements CryptoStore {
   readonly dialect: ReturnType<typeof dialectOf>;
+  readonly #cacheTtlMs: number;
+  readonly #cache = new Map<string, CachedKey>();
 
   constructor(
     readonly db: SqlDatabase,
     private readonly options: LucidStoreOptions = {},
   ) {
     this.dialect = dialectOf(db);
+    this.#cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
   }
 
   /** The version columns this store reads: never `material` in a metadata-only store. */
@@ -223,6 +247,57 @@ export class LucidStore implements CryptoStore {
     if (this.options.metadataOnly) {
       throw new Error("crypto: this store only reads another app's key metadata");
     }
+  }
+
+  #cached(partition: string, name: string): CachedKey | undefined {
+    if (this.#cacheTtlMs <= 0) return undefined;
+    const slot = cacheSlot(partition, name);
+    const entry = this.#cache.get(slot);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= Date.now()) {
+      this.#cache.delete(slot);
+      return undefined;
+    }
+    // Refresh recency (Map iteration order is insertion order).
+    this.#cache.delete(slot);
+    this.#cache.set(slot, entry);
+    return entry;
+  }
+
+  #remember(partition: string, name: string, entry: CachedKey): void {
+    if (this.#cacheTtlMs <= 0) return;
+    const slot = cacheSlot(partition, name);
+    this.#cache.delete(slot);
+    this.#cache.set(slot, entry);
+    while (this.#cache.size > MAX_CACHE_ENTRIES) {
+      const oldest = this.#cache.keys().next().value;
+      if (oldest === undefined) break;
+      this.#cache.delete(oldest);
+    }
+  }
+
+  #invalidate(partition: string, name: string): void {
+    this.#cache.delete(cacheSlot(partition, name));
+  }
+
+  #entryOf(key: CryptoKeyRecord, versions: CryptoKeyVersionRecord[], complete: boolean): CachedKey {
+    const entry: CachedKey = {
+      key,
+      versions: new Map(),
+      kids: new Map(),
+      complete,
+      expiresAt: Date.now() + this.#cacheTtlMs,
+    };
+    for (const version of versions) {
+      entry.versions.set(version.version, version);
+      if (version.kid !== undefined) entry.kids.set(version.kid, version.version);
+    }
+    return entry;
+  }
+
+  #cacheVersion(entry: CachedKey, version: CryptoKeyVersionRecord): void {
+    entry.versions.set(version.version, version);
+    if (version.kid !== undefined) entry.kids.set(version.kid, version.version);
   }
 
   async setup(): Promise<void> {
@@ -286,12 +361,17 @@ export class LucidStore implements CryptoStore {
   }
 
   async getKey(partition: string, name: string): Promise<CryptoKeyRecord | null> {
+    const cached = this.#cached(partition, name);
+    if (cached) return { ...cached.key };
     const rows = await query<KeyRow>(
       this.db,
       `SELECT ${KEY_COLUMNS} FROM crypto_keys WHERE app = ? AND name = ? LIMIT 1`,
       [partition, name],
     );
-    return rows[0] ? keyOf(rows[0]) : null;
+    if (!rows[0]) return null;
+    const record = keyOf(rows[0]);
+    this.#remember(partition, name, this.#entryOf(record, [], false));
+    return { ...record };
   }
 
   async listKeys(partition: string): Promise<CryptoKeyRecord[]> {
@@ -316,12 +396,18 @@ export class LucidStore implements CryptoStore {
     name: string,
     version: number,
   ): Promise<CryptoKeyVersionRecord | null> {
+    const cached = this.#cached(partition, name);
+    const hit = cached?.versions.get(version);
+    if (hit) return { ...hit };
     const rows = await query<VersionRow>(
       this.db,
       `SELECT ${this.#versionColumns} FROM crypto_key_versions WHERE app = ? AND name = ? AND version = ? LIMIT 1`,
       [partition, name, version],
     );
-    return rows[0] ? versionOf(rows[0]) : null;
+    if (!rows[0]) return null;
+    const found = versionOf(rows[0]);
+    if (cached) this.#cacheVersion(cached, found);
+    return { ...found };
   }
 
   async keyWithVersion(
@@ -329,6 +415,36 @@ export class LucidStore implements CryptoStore {
     name: string,
     lookup: KeyVersionLookup = {},
   ): Promise<KeyWithVersion | null> {
+    const cached = this.#cached(partition, name);
+    if (cached) {
+      const key = { ...cached.key };
+      if (lookup.kid !== undefined) {
+        const number = cached.kids.get(lookup.kid);
+        const hit = number === undefined ? undefined : cached.versions.get(number);
+        if (hit) return { key, version: { ...hit } };
+      } else {
+        const number = lookup.version ?? cached.key.latestVersion;
+        const hit = cached.versions.get(number);
+        if (hit) return { key, version: { ...hit } };
+      }
+      // The key is cached but that version is not: one version query instead of a join.
+      const found =
+        lookup.kid !== undefined
+          ? await query<VersionRow>(
+              this.db,
+              `SELECT ${this.#versionColumns} FROM crypto_key_versions WHERE app = ? AND name = ? AND kid = ? LIMIT 1`,
+              [partition, name, lookup.kid],
+            )
+          : await query<VersionRow>(
+              this.db,
+              `SELECT ${this.#versionColumns} FROM crypto_key_versions WHERE app = ? AND name = ? AND version = ? LIMIT 1`,
+              [partition, name, lookup.version ?? cached.key.latestVersion],
+            );
+      if (!found[0]) return { key, version: null };
+      const version = versionOf(found[0]);
+      this.#cacheVersion(cached, version);
+      return { key, version: { ...version } };
+    }
     const keyColumns =
       'k.app AS k_app, k.name AS k_name, k.type AS k_type, k.description AS k_description, k.latest_version AS k_latest_version, k.min_decryption_version AS k_min_decryption_version, k.deletion_allowed AS k_deletion_allowed, k.exportable AS k_exportable, k.created_at AS k_created_at, k.created_by AS k_created_by, k.updated_at AS k_updated_at, k.updated_by AS k_updated_by, k.deleted_at AS k_deleted_at';
     const material = this.options.metadataOnly ? "'' AS v_material" : 'v.material AS v_material';
@@ -355,16 +471,33 @@ export class LucidStore implements CryptoStore {
       bindings,
     );
     const row = rows[0];
-    return row ? { key: joinedKeyOf(row), version: joinedVersionOf(row) } : null;
+    if (!row) return null;
+    const key = joinedKeyOf(row);
+    const version = joinedVersionOf(row);
+    this.#remember(partition, name, this.#entryOf(key, version ? [version] : [], false));
+    return { key: { ...key }, version: version ? { ...version } : null };
   }
 
   async versions(partition: string, name: string): Promise<CryptoKeyVersionRecord[]> {
+    const cached = this.#cached(partition, name);
+    if (cached?.complete) {
+      return [...cached.versions.values()]
+        .sort((a, b) => a.version - b.version)
+        .map((version) => ({ ...version }));
+    }
     const rows = await query<VersionRow>(
       this.db,
       `SELECT ${this.#versionColumns} FROM crypto_key_versions WHERE app = ? AND name = ? ORDER BY version ASC`,
       [partition, name],
     );
-    return rows.map(versionOf);
+    const found = rows.map(versionOf);
+    if (cached) {
+      cached.versions.clear();
+      cached.kids.clear();
+      for (const version of found) this.#cacheVersion(cached, version);
+      cached.complete = true;
+    }
+    return found.map((version) => ({ ...version }));
   }
 
   async createKey(key: CryptoKeyRecord, version: CryptoKeyVersionRecord): Promise<void> {
@@ -408,6 +541,12 @@ export class LucidStore implements CryptoStore {
         ],
       );
     });
+    const record: CryptoKeyRecord = {
+      ...key,
+      updatedAt: key.updatedAt ?? key.createdAt,
+      updatedBy: key.updatedBy ?? key.createdBy,
+    };
+    this.#remember(key.partition, key.name, this.#entryOf(record, [version], false));
   }
 
   async addVersion(
@@ -453,6 +592,7 @@ export class LucidStore implements CryptoStore {
             [wanted, next.updatedAt, next.updatedBy, version.partition, version.name],
           );
         });
+        this.#invalidate(version.partition, version.name);
         return;
       } catch (error) {
         lastError = error;
@@ -464,6 +604,9 @@ export class LucidStore implements CryptoStore {
 
   async updateKey(partition: string, name: string, patch: KeyPolicyPatch): Promise<void> {
     this.#assertWritable();
+    // Read the current row fresh: a cached record within its TTL could overwrite another writer's
+    // policy change with stale values for the fields this patch omits.
+    this.#invalidate(partition, name);
     const current = await this.getKey(partition, name);
     if (!current) throw new Error(`crypto: key "${name}" does not exist`);
     const description =
@@ -488,6 +631,7 @@ export class LucidStore implements CryptoStore {
         name,
       ],
     );
+    this.#invalidate(partition, name);
   }
 
   async replaceMaterial(
@@ -507,6 +651,7 @@ export class LucidStore implements CryptoStore {
         ? [sealed, kid, partition, name, version]
         : [sealed, partition, name, version],
     );
+    this.#invalidate(partition, name);
   }
 
   async deleteKey(partition: string, name: string, at: string, by: string): Promise<void> {
@@ -529,6 +674,7 @@ export class LucidStore implements CryptoStore {
         [at, toNumber(record.latest_version) + 1, at, by, partition, name],
       );
     });
+    this.#invalidate(partition, name);
   }
 
   async appendAudit(record: CryptoAuditRecord): Promise<void> {

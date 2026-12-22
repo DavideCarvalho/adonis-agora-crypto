@@ -217,22 +217,22 @@ describe.each([
     const firstKid = (await crypto.getKey(principal, 'inbox')).versions[0]?.kid;
     await crypto.rotateKey(principal, 'inbox');
 
-    const latest = await store.keyWithVersion!('shop', 'orders');
+    const latest = await store.keyWithVersion('shop', 'orders');
     expect(latest?.key).toMatchObject({ name: 'orders', latestVersion: 2 });
     expect(latest?.version?.version).toBe(2);
 
-    const first = await store.keyWithVersion!('shop', 'orders', { version: 1 });
+    const first = await store.keyWithVersion('shop', 'orders', { version: 1 });
     expect(first?.key.latestVersion).toBe(2);
     expect(first?.version?.version).toBe(1);
 
-    const missingVersion = await store.keyWithVersion!('shop', 'orders', { version: 99 });
+    const missingVersion = await store.keyWithVersion('shop', 'orders', { version: 99 });
     expect(missingVersion?.key.name).toBe('orders');
     expect(missingVersion?.version).toBeNull();
 
-    const byKid = await store.keyWithVersion!('shop', 'inbox', { kid: firstKid });
+    const byKid = await store.keyWithVersion('shop', 'inbox', { kid: firstKid });
     expect(byKid?.version?.kid).toBe(firstKid);
     expect(byKid?.version?.version).toBe(1);
-    expect(await store.keyWithVersion!('shop', 'nope')).toBeNull();
+    expect(await store.keyWithVersion('shop', 'nope')).toBeNull();
   });
 });
 
@@ -249,5 +249,133 @@ describe('LucidStore metadata-only keyWithVersion', () => {
     expect(found?.version?.version).toBe(1);
     expect(found?.version?.sealed).toBe('');
     expect((await writer.keyWithVersion('shop', 'orders'))?.version?.sealed).not.toBe('');
+  });
+});
+
+/** Wraps a database so tests can count every statement the store sends. */
+function counted(db: SqlDatabase): { db: SqlDatabase; counts: { queries: number } } {
+  const counts = { queries: 0 };
+  return {
+    counts,
+    db: {
+      dialect: db.dialect,
+      rawQuery: (sql, bindings) => {
+        counts.queries += 1;
+        return db.rawQuery(sql, bindings);
+      },
+      transaction: (callback) => db.transaction((trx) => callback(trx)),
+    },
+  };
+}
+
+describe('LucidStore key cache', () => {
+  it('serves repeated reads from cache and invalidates on writes', async () => {
+    const { db, counts } = counted(await sqlite());
+    const store = new LucidStore(db);
+    await store.setup();
+    const crypto = new CryptoService({ store, keyring: testKeyring() });
+    await crypto.createKey(principal, { name: 'orders', type: 'aes256-gcm' });
+
+    // createKey seeds the cache: the first hot-path read and getKey/version do no query.
+    counts.queries = 0;
+    expect((await store.keyWithVersion('shop', 'orders'))?.version?.version).toBe(1);
+    await store.getKey('shop', 'orders');
+    await store.version('shop', 'orders', 1);
+    expect(counts.queries).toBe(0);
+    // versions() is not marked complete until it runs once, then it is cached too.
+    await store.versions('shop', 'orders');
+    await store.versions('shop', 'orders');
+    expect(counts.queries).toBe(1);
+
+    await store.updateKey('shop', 'orders', {
+      description: 'pii',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      updatedBy: 'test',
+    });
+    counts.queries = 0;
+    expect((await store.getKey('shop', 'orders'))?.description).toBe('pii');
+    expect(counts.queries).toBe(1);
+
+    const versionOne = (await store.version('shop', 'orders', 1))!;
+    await store.addVersion(
+      { ...versionOne, version: 2, sealed: 'agora:v1:second' },
+      { latestVersion: 2, updatedAt: '2026-01-02T00:00:00.000Z', updatedBy: 'test' },
+    );
+    counts.queries = 0;
+    expect((await store.keyWithVersion('shop', 'orders'))?.version?.version).toBe(2);
+    expect(counts.queries).toBe(1);
+
+    await store.replaceMaterial('shop', 'orders', 1, 'agora:v1:changed');
+    counts.queries = 0;
+    expect((await store.version('shop', 'orders', 1))?.sealed).toBe('agora:v1:changed');
+    expect(counts.queries).toBe(1);
+
+    await crypto.updateKeyPolicy(principal, 'orders', { deletionAllowed: true });
+    await crypto.deleteKey(principal, 'orders');
+    counts.queries = 0;
+    expect((await store.keyWithVersion('shop', 'orders'))?.key.deletedAt).toBeDefined();
+    expect(counts.queries).toBe(1);
+  });
+
+  it('caches non-latest and kid lookups after a key is cached', async () => {
+    const { db, counts } = counted(await sqlite());
+    const writer = new LucidStore(db);
+    await writer.setup();
+    const crypto = new CryptoService({ store: writer, keyring: testKeyring() });
+    await crypto.createKey(principal, { name: 'inbox', type: 'x25519' });
+    const kid = (await crypto.getKey(principal, 'inbox')).versions[0]?.kid;
+    await crypto.rotateKey(principal, 'inbox');
+
+    const reader = new LucidStore(db);
+    counts.queries = 0;
+    expect((await reader.keyWithVersion('shop', 'inbox'))?.version?.version).toBe(2);
+    expect(counts.queries).toBe(1);
+    // The cached key does not hold v1 yet: one version query, then cached.
+    expect((await reader.keyWithVersion('shop', 'inbox', { kid }))?.version?.version).toBe(1);
+    expect(counts.queries).toBe(2);
+    await reader.keyWithVersion('shop', 'inbox', { kid });
+    await reader.keyWithVersion('shop', 'inbox');
+    expect(counts.queries).toBe(2);
+  });
+
+  it('expires cached entries after cacheTtlMs, so another store is observed after the TTL', async () => {
+    const db = await sqlite();
+    const writer = new LucidStore(db);
+    await writer.setup();
+    const writerCrypto = new CryptoService({ store: writer, keyring: testKeyring() });
+    await writerCrypto.createKey(principal, { name: 'orders', type: 'aes256-gcm' });
+
+    const reader = new LucidStore(db, { cacheTtlMs: 40 });
+    expect((await reader.getKey('shop', 'orders'))?.description).toBeUndefined();
+    await writerCrypto.updateKeyPolicy(principal, 'orders', { description: 'changed elsewhere' });
+    expect((await reader.getKey('shop', 'orders'))?.description).toBeUndefined();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect((await reader.getKey('shop', 'orders'))?.description).toBe('changed elsewhere');
+  });
+
+  it('disables the cache with cacheTtlMs: 0', async () => {
+    const { db, counts } = counted(await sqlite());
+    const store = new LucidStore(db, { cacheTtlMs: 0 });
+    await store.setup();
+    const crypto = new CryptoService({ store, keyring: testKeyring() });
+    await crypto.createKey(principal, { name: 'orders', type: 'aes256-gcm' });
+    counts.queries = 0;
+    await store.keyWithVersion('shop', 'orders');
+    await store.keyWithVersion('shop', 'orders');
+    expect(counts.queries).toBe(2);
+  });
+
+  it('caches metadata-only reads without selecting material', async () => {
+    const { db, counts } = counted(await sqlite());
+    const writer = new LucidStore(db);
+    await writer.setup();
+    const crypto = new CryptoService({ store: writer, keyring: testKeyring() });
+    await crypto.createKey(principal, { name: 'orders', type: 'aes256-gcm' });
+    const reader = new LucidStore(db, { metadataOnly: true });
+    counts.queries = 0;
+    expect((await reader.keyWithVersion('shop', 'orders'))?.version?.sealed).toBe('');
+    expect(counts.queries).toBe(1);
+    expect((await reader.keyWithVersion('shop', 'orders'))?.version?.sealed).toBe('');
+    expect(counts.queries).toBe(1);
   });
 });

@@ -267,8 +267,8 @@ describe('the federated read side', () => {
     const reader = readOnlyCryptoStore(store);
     expect((await reader.versions('et', 'orders'))[0]?.sealed).toBe('');
     expect((await store.versions('et', 'orders'))[0]?.sealed).not.toBe('');
-    expect((await reader.keyWithVersion!('et', 'orders'))?.version?.sealed).toBe('');
-    expect((await store.keyWithVersion!('et', 'orders'))?.version?.sealed).not.toBe('');
+    expect((await reader.keyWithVersion('et', 'orders'))?.version?.sealed).toBe('');
+    expect((await store.keyWithVersion('et', 'orders'))?.version?.sealed).not.toBe('');
     await reader.appendAudit({} as never);
     await expect(reader.deleteKey('et', 'orders', 'n', 'a')).rejects.toThrow(/through that app/);
   });

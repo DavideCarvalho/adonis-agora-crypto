@@ -150,10 +150,8 @@ function ciphertextLookup(ciphertext: unknown): KeyVersionLookup | undefined {
 
 interface KeyVersionRead {
   record: CryptoKeyRecord;
-  /** The version the combined read selected, or null when no row matched. Undefined on fallback. */
+  /** The version the combined read selected, or null when no row matched. */
   version: CryptoKeyVersionRecord | null;
-  /** True when the store answered key + version in one read (`keyWithVersion`). */
-  combined: boolean;
 }
 
 export interface ListKeysQuery {
@@ -541,9 +539,9 @@ export class CryptoService {
   }
 
   /**
-   * Reads a key and, when the store supports it, one of its versions in a single query. Key errors
-   * keep the exact order and wording of `#keyRecord`; version validation stays in `#chooseVersion`
-   * so callers can keep their argument checks between the two.
+   * Reads a key and one of its versions in a single store call. Key errors keep the exact order and
+   * wording of `#keyRecord`; version validation stays in `#chooseVersion` so callers can keep their
+   * argument checks between the two.
    */
   async #keyAndVersion(
     principal: CryptoPrincipal,
@@ -552,25 +550,16 @@ export class CryptoService {
   ): Promise<KeyVersionRead> {
     if (!isValidKeyName(name))
       throw new CryptoError('invalid', `crypto: invalid key name "${name}"`);
-    const combined = this.store.keyWithVersion;
-    if (combined !== undefined) {
-      const found = await combined.call(this.store, principal.partition, name, lookup);
-      if (!found) throw new CryptoError('not_found', `crypto: no key named "${name}"`);
-      if (found.key.deletedAt !== undefined) {
-        throw new CryptoError('deleted', `crypto: key "${name}" was deleted`);
-      }
-      return { record: found.key, version: found.version, combined: true };
-    }
-    const record = await this.store.getKey(principal.partition, name);
-    if (!record) throw new CryptoError('not_found', `crypto: no key named "${name}"`);
-    if (record.deletedAt !== undefined) {
+    const found = await this.store.keyWithVersion(principal.partition, name, lookup);
+    if (!found) throw new CryptoError('not_found', `crypto: no key named "${name}"`);
+    if (found.key.deletedAt !== undefined) {
       throw new CryptoError('deleted', `crypto: key "${name}" was deleted`);
     }
-    return { record, version: null, combined: false };
+    return { record: found.key, version: found.version };
   }
 
   /** Validates the requested version with the same checks and messages as `#versionFor`, then uses
-   * the version already read with the key (or asks the store on the fallback path). */
+   * the version already read with the key. */
   async #chooseVersion(
     record: CryptoKeyRecord,
     read: KeyVersionRead,
@@ -590,16 +579,10 @@ export class CryptoService {
         `crypto: version ${version} of "${record.name}" is retired (minDecryptionVersion is ${record.minDecryptionVersion})`,
       );
     }
-    if (read.combined) {
-      if (!read.version || read.version.version !== version) {
-        throw new CryptoError('not_found', `crypto: "${record.name}" has no version ${version}`);
-      }
-      return read.version;
-    }
-    const found = await this.store.version(record.partition, record.name, version);
-    if (!found)
+    if (!read.version || read.version.version !== version) {
       throw new CryptoError('not_found', `crypto: "${record.name}" has no version ${version}`);
-    return found;
+    }
+    return read.version;
   }
 
   /**
@@ -776,7 +759,7 @@ export class CryptoService {
           updatedAt: now,
           updatedBy: principal.actor,
         };
-        await this.store.createKey(record, {
+        const version: CryptoKeyVersionRecord = {
           partition: principal.partition,
           name,
           version: 1,
@@ -785,8 +768,13 @@ export class CryptoService {
           ...(sealed.publicKey !== undefined ? { publicKey: sealed.publicKey } : {}),
           createdAt: now,
           createdBy: principal.actor,
-        });
-        return { result: await this.#view(record), version: 1 };
+        };
+        await this.store.createKey(record, version);
+        // The key and its only version are in hand: build the view without reading them back.
+        return {
+          result: { ...record, versions: [await this.#versionView(record, version)] },
+          version: 1,
+        };
       },
       metadata,
     );
@@ -1141,26 +1129,14 @@ export class CryptoService {
       if (kid === undefined) {
         throw new CryptoError('invalid', 'crypto: not an agora:pk1 ciphertext');
       }
-      if (read.combined) {
-        if (!read.version || read.version.kid !== kid) {
-          throw new CryptoError(
-            'not_found',
-            `crypto: "${record.name}" has no version with kid "${kid}"`,
-          );
-        }
-        version = read.version;
-        versionNumber = version.version;
-      } else {
-        const versions = await this.store.versions(record.partition, record.name);
-        const found = versions.find((entry) => entry.kid === kid);
-        if (!found) {
-          throw new CryptoError(
-            'not_found',
-            `crypto: "${record.name}" has no version with kid "${kid}"`,
-          );
-        }
-        versionNumber = found.version;
+      if (!read.version || read.version.kid !== kid) {
+        throw new CryptoError(
+          'not_found',
+          `crypto: "${record.name}" has no version with kid "${kid}"`,
+        );
       }
+      version = read.version;
+      versionNumber = version.version;
     } else if (isKemKeyType(record.type)) {
       const parsed = readKw(ciphertext);
       if (parsed.key !== record.name) {
@@ -1182,22 +1158,12 @@ export class CryptoService {
       );
     }
     if (version === null) {
-      if (read.combined) {
-        if (read.version && read.version.version === versionNumber) version = read.version;
-        if (!version) {
-          throw new CryptoError(
-            'not_found',
-            `crypto: "${record.name}" has no version ${versionNumber}`,
-          );
-        }
-      } else {
-        version = await this.store.version(record.partition, record.name, versionNumber);
-        if (!version) {
-          throw new CryptoError(
-            'not_found',
-            `crypto: "${record.name}" has no version ${versionNumber}`,
-          );
-        }
+      if (read.version && read.version.version === versionNumber) version = read.version;
+      if (!version) {
+        throw new CryptoError(
+          'not_found',
+          `crypto: "${record.name}" has no version ${versionNumber}`,
+        );
       }
     }
     const material = await this.#material(record, version);

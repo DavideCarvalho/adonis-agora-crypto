@@ -123,10 +123,10 @@ export interface CryptoStore {
   partitions(): Promise<string[]>;
   version(partition: string, name: string, version: number): Promise<CryptoKeyVersionRecord | null>;
   /**
-   * Reads a key and one of its versions in one round trip (the service's hot path). Optional for
-   * third-party stores: without it the service calls `getKey` then `version`.
+   * Reads a key and one of its versions in one round trip (the service's hot path). Required:
+   * `CryptoService` always calls it instead of `getKey` followed by `version`/`versions`.
    */
-  keyWithVersion?(
+  keyWithVersion(
     partition: string,
     name: string,
     lookup?: KeyVersionLookup,
