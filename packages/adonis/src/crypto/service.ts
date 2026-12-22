@@ -67,6 +67,7 @@ import type {
   CryptoKeyRecord,
   CryptoKeyVersionRecord,
   CryptoStore,
+  KeyVersionLookup,
 } from '../store/store.js';
 import { openAead, readCiphertext, sealAead } from './ciphertext.js';
 import {
@@ -120,6 +121,40 @@ export interface CryptoServiceOptions {
 
 /** The keys a seal may create in the target partition (the Agora console keys, `console-<lib>`). */
 const SEAL_PROVISIONED_PREFIX = 'console-';
+
+/** Largest value a Postgres `integer` version column accepts; beyond it the validation error wins. */
+const MAX_INT4 = 2_147_483_647;
+
+/** Lookup for a version the service will validate itself; a value that cannot be a column value is omitted. */
+function versionLookup(version: unknown): KeyVersionLookup | undefined {
+  return typeof version === 'number' &&
+    Number.isInteger(version) &&
+    version >= 1 &&
+    version <= MAX_INT4
+    ? { version }
+    : undefined;
+}
+
+/** The version or kid a ciphertext names, parsed tentatively so the key + version read is one query. */
+function ciphertextLookup(ciphertext: unknown): KeyVersionLookup | undefined {
+  const kid = typeof ciphertext === 'string' ? sealedToKid(ciphertext) : undefined;
+  if (kid !== undefined) return { kid };
+  const parsed = readCiphertext(ciphertext);
+  if (parsed) return { version: parsed.version };
+  try {
+    return { version: readKw(ciphertext).version };
+  } catch {
+    return undefined;
+  }
+}
+
+interface KeyVersionRead {
+  record: CryptoKeyRecord;
+  /** The version the combined read selected, or null when no row matched. Undefined on fallback. */
+  version: CryptoKeyVersionRecord | null;
+  /** True when the store answered key + version in one read (`keyWithVersion`). */
+  combined: boolean;
+}
 
 export interface ListKeysQuery {
   page: number;
@@ -506,6 +541,68 @@ export class CryptoService {
   }
 
   /**
+   * Reads a key and, when the store supports it, one of its versions in a single query. Key errors
+   * keep the exact order and wording of `#keyRecord`; version validation stays in `#chooseVersion`
+   * so callers can keep their argument checks between the two.
+   */
+  async #keyAndVersion(
+    principal: CryptoPrincipal,
+    name: string,
+    lookup?: KeyVersionLookup,
+  ): Promise<KeyVersionRead> {
+    if (!isValidKeyName(name))
+      throw new CryptoError('invalid', `crypto: invalid key name "${name}"`);
+    const combined = this.store.keyWithVersion;
+    if (combined !== undefined) {
+      const found = await combined.call(this.store, principal.partition, name, lookup);
+      if (!found) throw new CryptoError('not_found', `crypto: no key named "${name}"`);
+      if (found.key.deletedAt !== undefined) {
+        throw new CryptoError('deleted', `crypto: key "${name}" was deleted`);
+      }
+      return { record: found.key, version: found.version, combined: true };
+    }
+    const record = await this.store.getKey(principal.partition, name);
+    if (!record) throw new CryptoError('not_found', `crypto: no key named "${name}"`);
+    if (record.deletedAt !== undefined) {
+      throw new CryptoError('deleted', `crypto: key "${name}" was deleted`);
+    }
+    return { record, version: null, combined: false };
+  }
+
+  /** Validates the requested version with the same checks and messages as `#versionFor`, then uses
+   * the version already read with the key (or asks the store on the fallback path). */
+  async #chooseVersion(
+    record: CryptoKeyRecord,
+    read: KeyVersionRead,
+    requested: number | undefined,
+    options: { ignorePolicy?: boolean } = {},
+  ): Promise<CryptoKeyVersionRecord> {
+    const version = requested ?? record.latestVersion;
+    if (!Number.isInteger(version) || version < 1) {
+      throw new CryptoError('invalid', 'crypto: version must be a positive integer');
+    }
+    if (version > record.latestVersion) {
+      throw new CryptoError('invalid', `crypto: "${record.name}" has no version ${version}`);
+    }
+    if (!options.ignorePolicy && version < record.minDecryptionVersion) {
+      throw new CryptoError(
+        'invalid',
+        `crypto: version ${version} of "${record.name}" is retired (minDecryptionVersion is ${record.minDecryptionVersion})`,
+      );
+    }
+    if (read.combined) {
+      if (!read.version || read.version.version !== version) {
+        throw new CryptoError('not_found', `crypto: "${record.name}" has no version ${version}`);
+      }
+      return read.version;
+    }
+    const found = await this.store.version(record.partition, record.name, version);
+    if (!found)
+      throw new CryptoError('not_found', `crypto: "${record.name}" has no version ${version}`);
+    return found;
+  }
+
+  /**
    * The version to use: the one asked for, or the latest. Retired versions are refused for
    * operations that consume a key's secrecy. `ignorePolicy` is for verification only: a signature
    * made by a version stays checkable after that version is retired for decryption.
@@ -799,14 +896,15 @@ export class CryptoService {
       name,
       ['crypto:keys:export', cryptoScope('decrypt', name)],
       async () => {
-        const record = await this.#keyRecord(principal, name);
+        const read = await this.#keyAndVersion(principal, name, versionLookup(version));
+        const record = read.record;
         if (!record.exportable) {
           throw new CryptoError(
             'not_exportable',
             `crypto: "${name}" is not exportable (set exportable first)`,
           );
         }
-        const chosen = await this.#versionFor(record, version);
+        const chosen = await this.#chooseVersion(record, read, version);
         const material = await this.#material(record, chosen);
         const exported = exportableMaterial(material);
         return {
@@ -961,13 +1059,14 @@ export class CryptoService {
       name,
       cryptoScope('encrypt', name),
       async () => {
-        const record = await this.#keyRecord(principal, name);
+        const read = await this.#keyAndVersion(principal, name, versionLookup(input.version));
+        const record = read.record;
         // `ENCRYPTION_KEY_TYPES` is what makes a KEM key refuse a plaintext: `#seal` can wrap under
         // one, but only `rewrap` may ask it to.
         this.#assertType(record, ENCRYPTION_KEY_TYPES, 'encrypt');
         const plaintext = assertPlaintext(input.plaintext);
         const aad = assertAad(input.aad);
-        const chosen = await this.#versionFor(record, input.version);
+        const chosen = await this.#chooseVersion(record, read, input.version);
         const material = await this.#material(record, chosen);
         // Every ciphertext write goes through `#seal`, so `encrypt` and `rewrap` cannot drift.
         const ciphertext = await this.#seal(name, record, chosen, material, plaintext, aad);
@@ -1028,26 +1127,40 @@ export class CryptoService {
     principal: CryptoPrincipal,
     input: { key: string; ciphertext: string; aad?: string | undefined },
   ): Promise<{ record: CryptoKeyRecord; version: CryptoKeyVersionRecord; plaintext: string }> {
-    const record = await this.#keyRecord(principal, input.key);
+    const lookup = ciphertextLookup(input.ciphertext);
+    const read = await this.#keyAndVersion(principal, input.key, lookup);
+    const record = read.record;
     // KEM keys open `agora:kw1:` payloads; they are not usable by `encrypt`.
     this.#assertType(record, [...ENCRYPTION_KEY_TYPES, ...KEM_KEY_TYPES], 'decrypt');
     const ciphertext = assertString(input.ciphertext, 'ciphertext');
     const aad = assertAad(input.aad);
-    let versionNumber: number | undefined;
+    let versionNumber: number;
+    let version: CryptoKeyVersionRecord | null = null;
     if (record.type === 'x25519') {
       const kid = sealedToKid(ciphertext);
       if (kid === undefined) {
         throw new CryptoError('invalid', 'crypto: not an agora:pk1 ciphertext');
       }
-      const versions = await this.store.versions(record.partition, record.name);
-      const found = versions.find((entry) => entry.kid === kid);
-      if (!found) {
-        throw new CryptoError(
-          'not_found',
-          `crypto: "${record.name}" has no version with kid "${kid}"`,
-        );
+      if (read.combined) {
+        if (!read.version || read.version.kid !== kid) {
+          throw new CryptoError(
+            'not_found',
+            `crypto: "${record.name}" has no version with kid "${kid}"`,
+          );
+        }
+        version = read.version;
+        versionNumber = version.version;
+      } else {
+        const versions = await this.store.versions(record.partition, record.name);
+        const found = versions.find((entry) => entry.kid === kid);
+        if (!found) {
+          throw new CryptoError(
+            'not_found',
+            `crypto: "${record.name}" has no version with kid "${kid}"`,
+          );
+        }
+        versionNumber = found.version;
       }
-      versionNumber = found.version;
     } else if (isKemKeyType(record.type)) {
       const parsed = readKw(ciphertext);
       if (parsed.key !== record.name) {
@@ -1068,12 +1181,24 @@ export class CryptoService {
         `crypto: version ${versionNumber} of "${record.name}" is retired (minDecryptionVersion is ${record.minDecryptionVersion})`,
       );
     }
-    const version = await this.store.version(record.partition, record.name, versionNumber);
-    if (!version) {
-      throw new CryptoError(
-        'not_found',
-        `crypto: "${record.name}" has no version ${versionNumber}`,
-      );
+    if (version === null) {
+      if (read.combined) {
+        if (read.version && read.version.version === versionNumber) version = read.version;
+        if (!version) {
+          throw new CryptoError(
+            'not_found',
+            `crypto: "${record.name}" has no version ${versionNumber}`,
+          );
+        }
+      } else {
+        version = await this.store.version(record.partition, record.name, versionNumber);
+        if (!version) {
+          throw new CryptoError(
+            'not_found',
+            `crypto: "${record.name}" has no version ${versionNumber}`,
+          );
+        }
+      }
     }
     const material = await this.#material(record, version);
     if (material.kind === 'x25519') {
@@ -1187,9 +1312,10 @@ export class CryptoService {
       name,
       cryptoScope('encapsulate', name),
       async () => {
-        const record = await this.#keyRecord(principal, name);
+        const read = await this.#keyAndVersion(principal, name);
+        const record = read.record;
         this.#assertType(record, KEM_KEY_TYPES, 'encapsulate');
-        const chosen = await this.#versionFor(record, undefined);
+        const chosen = await this.#chooseVersion(record, read, undefined);
         const material = await this.#material(record, chosen);
         if (!('seed' in material) || !isKemKeyType(material.kind)) {
           throw new CryptoError('unreadable', `crypto: "${name}" is not a ${record.type} key`);
@@ -1227,14 +1353,20 @@ export class CryptoService {
       name,
       cryptoScope('decapsulate', name),
       async () => {
-        const record = await this.#keyRecord(principal, name);
+        const tentative = readKct(input.ciphertext);
+        const read = await this.#keyAndVersion(
+          principal,
+          name,
+          tentative ? versionLookup(tentative.version) : undefined,
+        );
+        const record = read.record;
         this.#assertType(record, KEM_KEY_TYPES, 'decapsulate');
         const parsed = readKct(input.ciphertext);
         // The envelope names its key: serving another key's ciphertext here would be an oracle.
         if (!parsed || parsed.key !== name) {
           throw new CryptoError('invalid', 'crypto: not an agora:kct1 ciphertext for this key');
         }
-        const version = await this.#versionFor(record, parsed.version);
+        const version = await this.#chooseVersion(record, read, parsed.version);
         const material = await this.#material(record, version);
         if (!('seed' in material) || !isKemKeyType(material.kind)) {
           throw new CryptoError('unreadable', `crypto: "${name}" is not a ${record.type} key`);
@@ -1288,8 +1420,9 @@ export class CryptoService {
       required,
       async () => {
         const opened = await this.#open(principal, { ...input, key: name });
-        const target = await this.#keyRecord(principal, destination);
-        const latest = await this.#versionFor(target, undefined);
+        const targetRead = await this.#keyAndVersion(principal, destination);
+        const target = targetRead.record;
+        const latest = await this.#chooseVersion(target, targetRead, undefined);
         const material = await this.#material(target, latest);
         const ciphertext = await this.#seal(
           destination,
@@ -1327,9 +1460,10 @@ export class CryptoService {
       name,
       [cryptoScope('datakey', name), cryptoScope('encrypt', name), cryptoScope('decrypt', name)],
       async () => {
-        const record = await this.#keyRecord(principal, name);
+        const read = await this.#keyAndVersion(principal, name);
+        const record = read.record;
         this.#assertType(record, ['aes256-gcm'], 'a data key');
-        const chosen = await this.#versionFor(record, undefined);
+        const chosen = await this.#chooseVersion(record, read, undefined);
         const material = await this.#material(record, chosen);
         const dataKey = generateMaterial('aes256-gcm');
         if (dataKey.kind !== 'aes256-gcm') {
@@ -1363,10 +1497,11 @@ export class CryptoService {
     this.#ownPartitionOnly(principal, input, 'sign');
     const name = assertString(input?.key, 'key');
     return this.#perform(principal, 'sign', name, cryptoScope('sign', name), async () => {
-      const record = await this.#keyRecord(principal, name);
+      const read = await this.#keyAndVersion(principal, name);
+      const record = read.record;
       this.#assertType(record, SIGNING_KEY_TYPES, 'sign');
       const bytes = bytesOf(input.message, input.encoding);
-      const chosen = await this.#versionFor(record, undefined);
+      const chosen = await this.#chooseVersion(record, read, undefined);
       const material = await this.#material(record, chosen);
       if (isPqSigningKeyType(record.type)) {
         if (!chosen.kid) {
@@ -1469,9 +1604,10 @@ export class CryptoService {
     this.#ownPartitionOnly(principal, input, 'hmac');
     const name = assertString(input?.key, 'key');
     return this.#perform(principal, 'hmac', name, cryptoScope('hmac', name), async () => {
-      const record = await this.#keyRecord(principal, name);
+      const read = await this.#keyAndVersion(principal, name);
+      const record = read.record;
       this.#assertType(record, ['hmac-sha256'], 'hmac');
-      const chosen = await this.#versionFor(record, undefined);
+      const chosen = await this.#chooseVersion(record, read, undefined);
       const material = await this.#material(record, chosen);
       const message = bytesOf(input.message, input.encoding);
       const digest = createHmac('sha256', symmetricKeyOf(material))
@@ -1488,14 +1624,15 @@ export class CryptoService {
   async publicKey(principal: CryptoPrincipal, name: string): Promise<PublicKeyResult> {
     this.#assertPartition(principal);
     return this.#perform(principal, 'public-key', name, 'crypto:keys:read', async () => {
-      const record = await this.#keyRecord(principal, name);
+      const read = await this.#keyAndVersion(principal, name);
+      const record = read.record;
       if (!ASYMMETRIC_KEY_TYPES.includes(record.type)) {
         throw new CryptoError(
           'unsupported',
           `crypto: "${name}" is ${record.type} and has no public key`,
         );
       }
-      const chosen = await this.#versionFor(record, undefined);
+      const chosen = await this.#chooseVersion(record, read, undefined);
       // The column is not a gate: `#publicView` derives the half from sealed material, so a key with
       // a nulled column is still publishable and a nulled column alone is never an error.
       return { result: await this.#publicView(record, chosen) };

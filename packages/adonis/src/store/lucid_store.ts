@@ -13,6 +13,8 @@ import {
   type CryptoKeyVersionRecord,
   type CryptoStore,
   type KeyPolicyPatch,
+  type KeyVersionLookup,
+  type KeyWithVersion,
 } from './store.js';
 
 export interface LucidStoreOptions {
@@ -53,6 +55,30 @@ interface VersionRow {
   public_key: unknown;
   created_at: string;
   created_by: string;
+}
+
+interface JoinedKeyRow {
+  k_app: string;
+  k_name: string;
+  k_type: string;
+  k_description: string | null;
+  k_latest_version: unknown;
+  k_min_decryption_version: unknown;
+  k_deletion_allowed: unknown;
+  k_exportable: unknown;
+  k_created_at: string;
+  k_created_by: string;
+  k_updated_at: string | null;
+  k_updated_by: string | null;
+  k_deleted_at: string | null;
+  v_app: string | null;
+  v_name: string | null;
+  v_version: unknown | null;
+  v_material: string | null;
+  v_kid: string | null;
+  v_public_key: unknown;
+  v_created_at: string | null;
+  v_created_by: string | null;
 }
 
 interface AuditRow {
@@ -113,6 +139,42 @@ function versionOf(row: VersionRow): CryptoKeyVersionRecord {
     ...(publicKey !== undefined ? { publicKey } : {}),
     createdAt: row.created_at,
     createdBy: row.created_by,
+  };
+}
+
+function joinedKeyOf(row: JoinedKeyRow): CryptoKeyRecord {
+  return {
+    partition: row.k_app,
+    name: row.k_name,
+    type: row.k_type as CryptoKeyType,
+    ...(row.k_description !== null ? { description: row.k_description } : {}),
+    latestVersion: toNumber(row.k_latest_version),
+    minDecryptionVersion: toNumber(row.k_min_decryption_version),
+    deletionAllowed: toNumber(row.k_deletion_allowed) === 1,
+    exportable: toNumber(row.k_exportable) === 1,
+    createdAt: row.k_created_at,
+    createdBy: row.k_created_by,
+    ...(row.k_updated_at !== null ? { updatedAt: row.k_updated_at } : {}),
+    ...(row.k_updated_by !== null ? { updatedBy: row.k_updated_by } : {}),
+    ...(row.k_deleted_at !== null ? { deletedAt: row.k_deleted_at } : {}),
+  };
+}
+
+function joinedVersionOf(row: JoinedKeyRow): CryptoKeyVersionRecord | null {
+  if (row.v_version === null || row.v_version === undefined) return null;
+  const publicKey =
+    row.v_public_key === null || row.v_public_key === undefined
+      ? undefined
+      : parseJson<StoredPublicKey>(row.v_public_key);
+  return {
+    partition: row.v_app ?? row.k_app,
+    name: row.v_name ?? row.k_name,
+    version: toNumber(row.v_version),
+    sealed: row.v_material ?? '',
+    ...(row.v_kid !== null ? { kid: row.v_kid } : {}),
+    ...(publicKey !== undefined ? { publicKey } : {}),
+    createdAt: row.v_created_at ?? '',
+    createdBy: row.v_created_by ?? '',
   };
 }
 
@@ -260,6 +322,40 @@ export class LucidStore implements CryptoStore {
       [partition, name, version],
     );
     return rows[0] ? versionOf(rows[0]) : null;
+  }
+
+  async keyWithVersion(
+    partition: string,
+    name: string,
+    lookup: KeyVersionLookup = {},
+  ): Promise<KeyWithVersion | null> {
+    const keyColumns =
+      'k.app AS k_app, k.name AS k_name, k.type AS k_type, k.description AS k_description, k.latest_version AS k_latest_version, k.min_decryption_version AS k_min_decryption_version, k.deletion_allowed AS k_deletion_allowed, k.exportable AS k_exportable, k.created_at AS k_created_at, k.created_by AS k_created_by, k.updated_at AS k_updated_at, k.updated_by AS k_updated_by, k.deleted_at AS k_deleted_at';
+    const material = this.options.metadataOnly ? "'' AS v_material" : 'v.material AS v_material';
+    const versionColumns = `v.app AS v_app, v.name AS v_name, v.version AS v_version, ${material}, v.kid AS v_kid, v.public_key AS v_public_key, v.created_at AS v_created_at, v.created_by AS v_created_by`;
+    const conditions = ['v.app = k.app', 'v.name = k.name'];
+    const bindings: unknown[] = [];
+    if (lookup.kid !== undefined) {
+      conditions.push('v.kid = ?');
+      bindings.push(lookup.kid);
+    } else if (lookup.version !== undefined) {
+      conditions.push('v.version = ?');
+      bindings.push(lookup.version);
+    } else {
+      conditions.push('v.version = k.latest_version');
+    }
+    bindings.push(partition, name);
+    const rows = await query<JoinedKeyRow>(
+      this.db,
+      `SELECT ${keyColumns}, ${versionColumns} FROM crypto_keys k
+       LEFT JOIN crypto_key_versions v ON ${conditions.join(' AND ')}
+       WHERE k.app = ? AND k.name = ?
+       ORDER BY v.version ASC
+       LIMIT 1`,
+      bindings,
+    );
+    const row = rows[0];
+    return row ? { key: joinedKeyOf(row), version: joinedVersionOf(row) } : null;
   }
 
   async versions(partition: string, name: string): Promise<CryptoKeyVersionRecord[]> {

@@ -199,6 +199,8 @@ export type {
   CryptoKeyVersionRecord,
   CryptoStore,
   KeyPolicyPatch,
+  KeyVersionLookup,
+  KeyWithVersion,
 } from './store/store.js';
 export * from './subjects/index.js';
 export {

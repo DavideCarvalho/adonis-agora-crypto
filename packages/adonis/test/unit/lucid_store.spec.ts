@@ -202,3 +202,52 @@ describe.each([
     });
   });
 });
+
+describe.each([
+  ['LucidStore', async (): Promise<CryptoStore> => new LucidStore(await sqlite())],
+  ['MemoryStore', async (): Promise<CryptoStore> => new MemoryStore()],
+])('%s keyWithVersion', (_name, make) => {
+  it('reads the latest version, a requested version, a kid, and reports a missing version', async () => {
+    const store = await make();
+    await store.setup?.();
+    const crypto = new CryptoService({ store, keyring: testKeyring() });
+    await crypto.createKey(principal, { name: 'orders', type: 'aes256-gcm' });
+    await crypto.rotateKey(principal, 'orders');
+    await crypto.createKey(principal, { name: 'inbox', type: 'x25519' });
+    const firstKid = (await crypto.getKey(principal, 'inbox')).versions[0]?.kid;
+    await crypto.rotateKey(principal, 'inbox');
+
+    const latest = await store.keyWithVersion!('shop', 'orders');
+    expect(latest?.key).toMatchObject({ name: 'orders', latestVersion: 2 });
+    expect(latest?.version?.version).toBe(2);
+
+    const first = await store.keyWithVersion!('shop', 'orders', { version: 1 });
+    expect(first?.key.latestVersion).toBe(2);
+    expect(first?.version?.version).toBe(1);
+
+    const missingVersion = await store.keyWithVersion!('shop', 'orders', { version: 99 });
+    expect(missingVersion?.key.name).toBe('orders');
+    expect(missingVersion?.version).toBeNull();
+
+    const byKid = await store.keyWithVersion!('shop', 'inbox', { kid: firstKid });
+    expect(byKid?.version?.kid).toBe(firstKid);
+    expect(byKid?.version?.version).toBe(1);
+    expect(await store.keyWithVersion!('shop', 'nope')).toBeNull();
+  });
+});
+
+describe('LucidStore metadata-only keyWithVersion', () => {
+  it('reads key and version without selecting the sealed material', async () => {
+    const db = await sqlite();
+    const writer = new LucidStore(db);
+    await writer.setup();
+    const crypto = new CryptoService({ store: writer, keyring: testKeyring() });
+    await crypto.createKey(principal, { name: 'orders', type: 'aes256-gcm' });
+    const reader = new LucidStore(db, { metadataOnly: true });
+    const found = await reader.keyWithVersion('shop', 'orders');
+    expect(found?.key.name).toBe('orders');
+    expect(found?.version?.version).toBe(1);
+    expect(found?.version?.sealed).toBe('');
+    expect((await writer.keyWithVersion('shop', 'orders'))?.version?.sealed).not.toBe('');
+  });
+});
