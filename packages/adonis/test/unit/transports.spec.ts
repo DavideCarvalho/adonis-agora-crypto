@@ -254,3 +254,131 @@ describe('tenant transports', () => {
     expect(performance.now() - at).toBeLessThan(500);
   });
 });
+
+/** A Redis-shaped pair of connections: shared lists, a duplicated reader, TTL + disconnect records. */
+function recordingRedis(options: { dedicated?: boolean } = {}) {
+  const lists = new Map<string, string[]>();
+  const waiters = new Set<() => void>();
+  const stats = {
+    blockSeconds: [] as number[],
+    expire: [] as Array<{ key: string; seconds: number }>,
+    del: [] as string[],
+    disconnectCalls: 0,
+  };
+  let closed = false;
+  const wake = () => {
+    for (const waiter of [...waiters]) waiter();
+  };
+  const make = (isReader: boolean): RedisLike => {
+    const connection: RedisLike = {
+      async lpush(key, value) {
+        const list = lists.get(key) ?? [];
+        list.unshift(value);
+        lists.set(key, list);
+        wake();
+        return list.length;
+      },
+      async brpop(keys, timeoutSeconds) {
+        stats.blockSeconds.push(timeoutSeconds);
+        const deadline = Date.now() + timeoutSeconds * 1000;
+        for (;;) {
+          if (closed) return null;
+          for (const key of keys) {
+            const list = lists.get(key);
+            if (list && list.length > 0) {
+              const value = list.pop()!;
+              if (list.length === 0) lists.delete(key);
+              return [key, value];
+            }
+          }
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) return null;
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, Math.min(remaining, 25));
+            const waiter = () => {
+              clearTimeout(timer);
+              waiters.delete(waiter);
+              resolve();
+            };
+            waiters.add(waiter);
+          });
+        }
+      },
+      async expire(key, seconds) {
+        stats.expire.push({ key, seconds });
+        return 1;
+      },
+      async del(key) {
+        stats.del.push(key);
+        lists.delete(key);
+        return 1;
+      },
+    };
+    if (!isReader && options.dedicated) {
+      connection.duplicate = () => make(true);
+    }
+    if (isReader) {
+      connection.disconnect = () => {
+        stats.disconnectCalls += 1;
+        closed = true;
+        wake();
+      };
+    }
+    return connection;
+  };
+  return { connection: make(false), stats };
+}
+
+describe('Redis transport idle + shutdown + reply TTL', () => {
+  it('parks the serve loop on a duplicated connection for 30s and stops by disconnecting', async () => {
+    const fake = recordingRedis({ dedicated: true });
+    const driver = redisTransport({ connection: fake.connection, timeoutMs: 5000 });
+    const stop = await driver.serve(async () => null);
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(fake.stats.blockSeconds).toContain(30);
+    expect(fake.stats.blockSeconds).not.toContain(0.1);
+
+    const started = performance.now();
+    await stop();
+    expect(performance.now() - started).toBeLessThan(200);
+    expect(fake.stats.disconnectCalls).toBe(1);
+  });
+
+  it('sets a TTL on the reply key and does not DEL after a successful pop', async () => {
+    const fake = recordingRedis({ dedicated: true });
+    const driver = redisTransport({ connection: fake.connection, timeoutMs: 5000 });
+    const stop = await driver.serve(async (message) => ({
+      v: 1,
+      id: message.id,
+      ok: true,
+      result: { ok: true },
+    }));
+
+    const reply = await driver.request(
+      {
+        v: 1,
+        id: 'ttl-ok',
+        operation: 'whoami',
+        input: {},
+        token: 'bench',
+        issuedAt: Date.now(),
+      },
+      2000,
+    );
+    expect(reply).toMatchObject({ ok: true, id: 'ttl-ok' });
+    expect(fake.stats.expire).toEqual([{ key: 'crypto:reply:ttl-ok', seconds: 60 }]);
+    expect(fake.stats.del).toEqual([]);
+    await stop();
+  });
+
+  it('keeps the shared fallback when duplicate() is missing', async () => {
+    const fake = recordingRedis();
+    const driver = redisTransport({ connection: fake.connection, timeoutMs: 5000 });
+    const stop = await driver.serve(async () => null);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(fake.stats.blockSeconds).toContain(0.1);
+    expect(fake.stats.blockSeconds).not.toContain(30);
+    await stop();
+  });
+});

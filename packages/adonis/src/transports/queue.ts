@@ -47,6 +47,7 @@ function buildQueueTransport(options: QueueTransportOptions): BrokerDriver {
   const timeoutMs = options.timeoutMs ?? 10_000;
   const replyKey = (id: string) => `${prefix}:reply:${id}`;
   const deadKey = `${prefix}:dead`;
+  const ttlSeconds = Math.max(60, Math.ceil(timeoutMs / 1000) * 2);
 
   return {
     name: 'queue',
@@ -58,12 +59,17 @@ function buildQueueTransport(options: QueueTransportOptions): BrokerDriver {
         const seconds = Math.max(1, Math.ceil((cutoff - Date.now()) / 1000));
         const popped = await options.connection.brpop([replyKey(message.id)], seconds);
         if (popped === null) continue;
-        await options.connection.del?.(replyKey(message.id));
+        // `brpop` already removed the only element, so Redis dropped the key: no `del` needed.
         try {
           return JSON.parse(popped[1]) as TransportReplyMessage;
         } catch {
           throw new TransportError('malformed', 'the reply is not JSON');
         }
+      }
+      try {
+        await options.connection.del?.(replyKey(message.id));
+      } catch {
+        // Best effort: a late reply is covered by its TTL.
       }
       throw new TransportError('timeout', `no reply within ${budget}ms`);
     },
@@ -77,7 +83,15 @@ function buildQueueTransport(options: QueueTransportOptions): BrokerDriver {
           await options.connection.lpush(deadKey, JSON.stringify({ reason: 'poison', payload }));
           return;
         }
-        await options.connection.lpush(replyKey(reply.id), JSON.stringify(reply));
+        const key = replyKey(reply.id);
+        await options.connection.lpush(key, JSON.stringify(reply));
+        if (typeof options.connection.expire === 'function') {
+          try {
+            await options.connection.expire(key, ttlSeconds);
+          } catch {
+            // The reply was delivered; a TTL failure must not fail the call.
+          }
+        }
       });
     },
   };
