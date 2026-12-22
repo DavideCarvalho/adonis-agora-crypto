@@ -1,5 +1,14 @@
 # @adonis-agora/crypto
 
+## 1.3.1
+
+### Patch Changes
+
+- [#57](https://github.com/DavideCarvalho/adonis-agora-crypto/pull/57) [`65b9922`](https://github.com/DavideCarvalho/adonis-agora-crypto/commit/65b99227500d5da1a0577ffdf5a1a3e27f2f204f) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - Reduce crypto hot-path I/O: read a key and its version in one query via an optional
+  `CryptoStore.keyWithVersion` store method, run the Redis serve loop on a duplicated connection with
+  a long `BRPOP` that shutdown aborts immediately, and expire reply keys instead of leaking them when a
+  caller times out.
+
 ## 1.3.0
 
 ### Minor Changes
