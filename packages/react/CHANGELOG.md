@@ -1,5 +1,11 @@
 # @adonis-agora/crypto-react
 
+## 1.1.2
+
+### Patch Changes
+
+- [#58](https://github.com/DavideCarvalho/adonis-agora-crypto/pull/58) [`0c32567`](https://github.com/DavideCarvalho/adonis-agora-crypto/commit/0c32567c9bfcba9dba752d423805d5dc1f864797) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - Update `@noble/post-quantum` to 0.8.1, which is several times faster, plus `@noble/curves` 2.5.2 and `@noble/hashes` 2.5.1. Keys, sealed envelopes and signatures made with the previous version keep working, and the other way around.
+
 ## 1.1.1
 
 ### Patch Changes
