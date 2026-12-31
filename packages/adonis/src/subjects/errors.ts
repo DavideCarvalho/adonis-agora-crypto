@@ -12,12 +12,7 @@
  * - `failed`: anything else the control plane reported.
  */
 export type SubjectKeyErrorCode =
-  | 'unavailable'
-  | 'forgotten'
-  | 'invalid'
-  | 'denied'
-  | 'sealed'
-  | 'failed';
+  'unavailable' | 'forgotten' | 'invalid' | 'denied' | 'sealed' | 'failed';
 
 /** The one error type subject keys and encrypted columns throw. Never carries plaintext. */
 export class SubjectKeyError extends Error {

@@ -11,8 +11,7 @@ import type { CryptoClient, EnvelopeCipher } from '@adonis-agora/crypto-core';
  *   `control-plane`): the calls run in process, no HTTP hop, same audit.
  */
 export type CipherSource =
-  | { client: CryptoClient }
-  | { service: CryptoService; partition: string; actor?: string };
+  { client: CryptoClient } | { service: CryptoService; partition: string; actor?: string };
 
 /** The two calls every integration needs (`encrypt` / `decrypt` on one key). */
 export type Cipher = EnvelopeCipher;

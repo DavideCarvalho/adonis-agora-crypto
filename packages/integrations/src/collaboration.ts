@@ -84,8 +84,7 @@ export interface KeyCodecOptions<M> extends BaseOptions<M> {
 }
 
 export type CollaborationCodecOptions<M = RegExpExecArray> =
-  | SubjectCodecOptions<M>
-  | KeyCodecOptions<M>;
+  SubjectCodecOptions<M> | KeyCodecOptions<M>;
 
 /** A `StorageCodec` for `lucidStorage({ codec })` / `withCodec(...)`. */
 export interface CollaborationCodec {
